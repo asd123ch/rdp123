@@ -10,6 +10,7 @@ use security_framework::passwords::{
 use zeroize::{Zeroize, Zeroizing};
 
 const SERVICE: &str = "ch.asd123.rdp123";
+const GATEWAY_SERVICE: &str = "ch.asd123.rdp123.rd-gateway";
 /// Service name used by builds before the bundle-identifier change; entries
 /// found under it are migrated on first read.
 const LEGACY_SERVICE: &str = "ch.rdp123.app";
@@ -23,6 +24,23 @@ const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 pub fn store_password(account: &str, password: &str) -> Result<()> {
     set_generic_password(SERVICE, account, password.as_bytes())?;
     Ok(())
+}
+
+pub fn load_gateway_password(account: &str) -> Result<Option<String>> {
+    load_from_service(GATEWAY_SERVICE, account)
+}
+
+pub fn store_gateway_password(account: &str, password: &str) -> Result<()> {
+    set_generic_password(GATEWAY_SERVICE, account, password.as_bytes())?;
+    Ok(())
+}
+
+pub fn delete_gateway_password(account: &str) -> Result<()> {
+    match delete_generic_password(GATEWAY_SERVICE, account) {
+        Ok(()) => Ok(()),
+        Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Load the password for `account`, or `None` if there is no entry.

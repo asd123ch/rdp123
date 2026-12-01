@@ -22,8 +22,8 @@ pub mod wol;
 pub use framebuffer::SharedFramebuffer;
 pub use profile::{
     AudioMode, AuthenticationMode, ClipboardMode, ColorQuality, Connection, ConnectionKind,
-    Document, GraphicsMode, PasswordPolicy, ProfileStore, RdpOptions, ResolutionMode, ScalingLevel,
-    Settings, TerminalKind,
+    Document, GatewaySettings, GraphicsMode, PasswordPolicy, ProfileStore, RdpOptions,
+    ResolutionMode, ScalingLevel, Settings, TerminalKind,
 };
 pub use session::{
     spawn as spawn_session, InputEvent, PointerButton, SessionCommand, SessionConfig, SessionEvent,

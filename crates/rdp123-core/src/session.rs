@@ -66,6 +66,9 @@ use crate::keymap;
 use crate::profile::{AudioMode, AuthenticationMode, ClipboardMode, GraphicsMode};
 use crate::rdsaad::RdsAadClient;
 
+mod gateway;
+pub use gateway::GatewayConfig;
+
 /// The pixel format shared by the decoded image, the framebuffer and CoreGraphics.
 const PIXEL_FORMAT: PixelFormat = PixelFormat::BgrX32;
 
@@ -76,7 +79,9 @@ const SHUTDOWN_FLUSH: std::time::Duration = std::time::Duration::from_millis(500
 /// treats this as expected and shows no error dialog.
 pub const REMOTE_ENDED: &str = "the remote session ended";
 
-type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
+trait RdpTransport: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync> RdpTransport for T {}
+type TlsStream = tokio_rustls::client::TlsStream<Box<dyn RdpTransport>>;
 type SessionFramed = TokioFramed<TlsStream>;
 type SessionReader = TokioFramed<tokio::io::ReadHalf<TlsStream>>;
 type SessionWriter = TokioFramed<tokio::io::WriteHalf<TlsStream>>;
@@ -1179,6 +1184,10 @@ pub enum SessionEvent {
         is_change: bool,
         reply: oneshot::Sender<bool>,
     },
+    GatewayConsent {
+        message: String,
+        reply: std::sync::mpsc::Sender<bool>,
+    },
     /// Open the Microsoft login page and return its final OAuth redirect URL.
     EntraSignIn {
         authorization_url: String,
@@ -1209,6 +1218,7 @@ pub enum SessionEvent {
 pub struct SessionConfig {
     pub host: String,
     pub port: u16,
+    pub gateway: Option<GatewayConfig>,
     pub username: String,
     pub password: String,
     pub domain: Option<String>,
@@ -1532,6 +1542,7 @@ const PROTOCOL_TIMEOUT: Duration = Duration::from_secs(30);
 enum SessionEnd {
     /// User closed the window (or dropped the handle) — do not reconnect.
     UserQuit,
+    GatewayIdleTimeout,
     /// Connection dropped — reconnect if enabled.
     Disconnected(String),
 }
@@ -1586,12 +1597,45 @@ fn reconnect_delay(config: &SessionConfig) -> Duration {
     Duration::from_secs(secs)
 }
 
+fn after_active_session(
+    end: SessionEnd,
+    config: &SessionConfig,
+    gateway_ended: bool,
+    idle_enforced: bool,
+) -> Outcome {
+    use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
+    let reason = match end {
+        SessionEnd::UserQuit => return Outcome::Stop,
+        // Read and write can report different errors for the same revoked tunnel.
+        // Use the gateway worker's decision before considering a reconnect.
+        _ if gateway_ended => gateway::AUTHORIZATION_ENDED.into(),
+        SessionEnd::GatewayIdleTimeout => "The RD Gateway idle time limit was reached.".into(),
+        SessionEnd::Disconnected(reason) => {
+            let idle_expired = idle_enforced
+                && reason
+                    == ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::IdleTimeout)
+                        .description();
+            if config.reconnect && !ends_for_good(&reason) && !idle_expired {
+                return Outcome::Retry {
+                    delay: reconnect_delay(config),
+                    reconnect_attempt: Some(1),
+                };
+            }
+            reason
+        }
+    };
+    Outcome::Fail {
+        reason,
+        event: TerminalEvent::Disconnected,
+    }
+}
+
 async fn run(
     mut config: SessionConfig,
     framebuffer: Arc<SharedFramebuffer>,
     mut command_rx: Receiver<SessionCommand>,
     pending: Arc<PendingCommands>,
-    event_cb: EventCb,
+    mut event_cb: EventCb,
 ) {
     if let Err(error) = config.authentication.validate_username(&config.username) {
         event_cb(SessionEvent::Error(error.to_string()));
@@ -1629,7 +1673,11 @@ async fn run(
     let mut failures: u32 = 0;
     // Wake-on-LAN: parsed once; a packet goes out before every initial attempt
     // (a machine that is already awake simply ignores it).
-    let wake_mac = config.wake_mac.as_deref().and_then(crate::wol::parse_mac);
+    let wake_mac = if config.gateway.is_none() {
+        config.wake_mac.as_deref().and_then(crate::wol::parse_mac)
+    } else {
+        None
+    };
     let max_initial_failures = if wake_mac.is_some() {
         MAX_INITIAL_FAILURES_WOL
     } else {
@@ -1659,7 +1707,8 @@ async fn run(
                 local_clip.clone(),
                 clip_tx.clone(),
                 audio.as_ref(),
-                &event_cb,
+                &pending.shutdown,
+                &mut event_cb,
             ),
         )
         .await
@@ -1667,10 +1716,10 @@ async fn run(
             break;
         };
         let outcome = match connection {
-            Ok((connection_result, framed)) => {
+            Ok((connection_result, framed, policy)) => {
                 connected_once = true;
                 failures = 0;
-                if audio.is_some() {
+                if audio.is_some() && policy.audio {
                     // Joined channel = the host accepted audio redirection; a
                     // missing join means it is disabled server-side (GPO or a
                     // stopped Windows Audio service), not a client problem.
@@ -1687,10 +1736,14 @@ async fn run(
                 }
                 if !config.reconnect {
                     config.password.zeroize();
+                    if let Some(gateway) = &mut config.gateway {
+                        gateway.password.zeroize();
+                    }
                 }
-                match run_session(
+                let end = run_session(
                     connection_result,
                     framed,
+                    &policy,
                     &mut config,
                     &framebuffer,
                     &mut command_rx,
@@ -1700,23 +1753,13 @@ async fn run(
                     &local_clip,
                     &event_cb,
                 )
-                .await
-                {
-                    SessionEnd::UserQuit => Outcome::Stop,
-                    SessionEnd::Disconnected(reason) => {
-                        if config.reconnect && !ends_for_good(&reason) {
-                            Outcome::Retry {
-                                delay: reconnect_delay(&config),
-                                reconnect_attempt: Some(1),
-                            }
-                        } else {
-                            Outcome::Fail {
-                                reason,
-                                event: TerminalEvent::Disconnected,
-                            }
-                        }
-                    }
-                }
+                .await;
+                after_active_session(
+                    end,
+                    &config,
+                    policy.authorization_ended(),
+                    policy.idle_timeout.is_some(),
+                )
             }
             Err(failure) => {
                 let (error, retryable) = failure.into_parts();
@@ -1902,6 +1945,7 @@ fn drain_should_stop(
 async fn run_session(
     connection_result: ConnectionResult,
     framed: SessionFramed,
+    policy: &gateway::Policy,
     config: &mut SessionConfig,
     framebuffer: &SharedFramebuffer,
     command_rx: &mut Receiver<SessionCommand>,
@@ -1952,7 +1996,7 @@ async fn run_session(
     // closed channel or the select loop would spin at 100% CPU.
     let mut clip_open = true;
     let mut remote_clip = ClipboardFileWorker::start(clip_tx);
-    {
+    if policy.files {
         let state = local_clip.lock().unwrap();
         if let LocalClip::PendingFiles { id, paths } = &state.clip {
             let _ = remote_clip.submit(ClipSignal::CollectLocalFiles {
@@ -2023,6 +2067,8 @@ async fn run_session(
                 }
             }
             tokio::select! {
+                _ = tokio::time::sleep_until(last_input.checked_add(policy.idle_timeout.unwrap_or_default()).unwrap_or(last_input)),
+                    if policy.idle_timeout.is_some() => break SessionEnd::GatewayIdleTimeout,
                 _ = &mut writer_task => {
                     break SessionEnd::Disconnected("The connection stopped sending data or timed out.".into());
                 }
@@ -2031,6 +2077,13 @@ async fn run_session(
                     let Some(cmd) = resolve_pending_command(cmd, pending) else {
                         continue;
                     };
+                    if !policy.clipboard && matches!(cmd, SessionCommand::LocalClipboard(_)
+                        | SessionCommand::LocalClipboardFiles(_) | SessionCommand::PasteLocalClipboard(_)) {
+                        continue;
+                    }
+                    let cmd = if !policy.files && matches!(cmd, SessionCommand::LocalClipboardFiles(_)) {
+                        SessionCommand::LocalClipboard(String::new())
+                    } else { cmd };
                     if matches!(cmd, SessionCommand::Input(_)) {
                         last_input = tokio::time::Instant::now();
                     }
@@ -2075,7 +2128,7 @@ async fn run_session(
                     }
                 }
 
-                _ = clipboard_timeout_tick.tick(), if config.clipboard.enabled() => {
+                _ = clipboard_timeout_tick.tick(), if policy.clipboard && config.clipboard.enabled() => {
                     if let Err(error) = send_cliprdr(&mut active_stage, &out_tx, |clipboard| {
                         clipboard.drive_timeouts()
                     }).await {
@@ -2087,7 +2140,7 @@ async fn run_session(
                 // sleep target moves with `last_input`, so any real input reschedules
                 // it and the tap only fires after a full idle interval.
                 _ = tokio::time::sleep_until(last_input + KEEP_ALIVE_INTERVAL),
-                    if config.keep_alive && !any_key_held(&input_db) =>
+                    if config.keep_alive && policy.idle_timeout.is_none() && !any_key_held(&input_db) =>
                 {
                     match send_keepalive_tap(
                         &mut reader, &out_tx, &mut active_stage, &mut image,
@@ -2234,18 +2287,59 @@ async fn connect(
     local_clip: LocalClipState,
     clip_tx: Sender<ClipSignal>,
     audio: Option<&crate::audio::AudioPlayer>,
+    shutdown: &AtomicBool,
+    event_cb: &mut EventCb,
+) -> std::result::Result<(ConnectionResult, SessionFramed, gateway::Policy), ConnectFailure> {
+    let (stream, client_addr, policy): (Box<dyn RdpTransport>, _, _) =
+        if let Some(settings) = &config.gateway {
+            let (stream, addr, policy) =
+                gateway::open(settings, &config.host, config.port, shutdown, event_cb).await?;
+            (Box::new(stream), addr, policy)
+        } else {
+            let tcp = connect_tcp(&config.host, config.port).await?;
+            tcp.set_nodelay(true).ok();
+            if let Err(error) = socket2::SockRef::from(&tcp).set_tcp_keepalive(&TCP_KEEPALIVE) {
+                tracing::warn!("could not enable TCP keepalive: {error}");
+            }
+            let addr = tcp
+                .local_addr()
+                .context("resolving local address")
+                .map_err(ConnectFailure::fatal)?;
+            (Box::new(tcp), addr, gateway::Policy::UNRESTRICTED)
+        };
+
+    let result = negotiate(
+        stream,
+        client_addr,
+        &policy,
+        config,
+        rdsaad_client,
+        session_trusted,
+        local_clip,
+        clip_tx,
+        audio,
+        event_cb,
+    )
+    .await;
+    if policy.authorization_ended() {
+        return Err(ConnectFailure::fatal(anyhow!(gateway::AUTHORIZATION_ENDED)));
+    }
+    result.map(|(connected, framed)| (connected, framed, policy))
+}
+
+async fn negotiate(
+    stream: Box<dyn RdpTransport>,
+    client_addr: SocketAddr,
+    policy: &gateway::Policy,
+    config: &SessionConfig,
+    rdsaad_client: &mut Option<RdsAadClient>,
+    session_trusted: &mut Option<String>,
+    local_clip: LocalClipState,
+    clip_tx: Sender<ClipSignal>,
+    audio: Option<&crate::audio::AudioPlayer>,
     event_cb: &EventCb,
 ) -> std::result::Result<(ConnectionResult, SessionFramed), ConnectFailure> {
-    let tcp = connect_tcp(&config.host, config.port).await?;
-    tcp.set_nodelay(true).ok();
-    if let Err(error) = socket2::SockRef::from(&tcp).set_tcp_keepalive(&TCP_KEEPALIVE) {
-        tracing::warn!("could not enable TCP keepalive: {error}");
-    }
-    let client_addr = tcp
-        .local_addr()
-        .context("resolving local address")
-        .map_err(ConnectFailure::fatal)?;
-
+    let audio = audio.filter(|_| policy.audio);
     let display_control = DisplayControlClient::new(|_caps| Ok(Vec::new()));
     let mut drdynvc = DrdynvcClient::new().with_dynamic_channel(display_control);
     if let Some(player) = audio {
@@ -2285,20 +2379,32 @@ async fn connect(
     }
 
     // Only register clipboard redirection when it is enabled.
-    if config.clipboard.enabled() {
-        local_clip.lock().unwrap().reset_connection();
+    if policy.clipboard && config.clipboard.enabled() {
+        {
+            let mut state = local_clip.lock().unwrap();
+            state.reset_connection();
+            if !policy.files
+                && matches!(
+                    state.clip,
+                    LocalClip::Files(_) | LocalClip::PendingFiles { .. }
+                )
+            {
+                state.replace_now(LocalClip::Empty);
+            }
+        }
         let backend = MacClipboardBackend {
             tx: clip_tx,
             local_clip,
             tmp: std::env::temp_dir().to_string_lossy().into_owned(),
             mode: config.clipboard,
+            files_allowed: policy.files,
         };
         connector.attach_static_channel(CliprdrClient::new(Box::new(backend)));
     } else {
         drop((clip_tx, local_clip));
     }
 
-    let mut framed = TokioFramed::new(tcp);
+    let mut framed = TokioFramed::new(stream);
 
     // 1. Pre-TLS X.224 negotiation.
     let should_upgrade =
@@ -3504,6 +3610,7 @@ struct MacClipboardBackend {
     local_clip: LocalClipState,
     tmp: String,
     mode: ClipboardMode,
+    files_allowed: bool,
 }
 
 impl MacClipboardBackend {
@@ -3639,6 +3746,9 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        if !self.files_allowed {
+            return ClipboardGeneralCapabilityFlags::empty();
+        }
         // File streams for Finder -> Explorer copies; names stay relative.
         ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
             | ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS
@@ -3715,7 +3825,7 @@ impl CliprdrBackend for MacClipboardBackend {
             f.name()
                 .is_some_and(|name| name.value() == "FileGroupDescriptorW")
         });
-        if let Some(format) = file_list {
+        if let Some(format) = file_list.filter(|_| self.files_allowed) {
             self.queue_signal(ClipSignal::InitiatePaste(format.id()));
         } else if available_formats
             .iter()
@@ -3771,10 +3881,19 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
-        self.queue_file_contents_response(request);
+        if self.files_allowed {
+            self.queue_file_contents_response(request);
+        } else {
+            self.queue_signal(ClipSignal::SubmitFileContents(
+                FileContentsResponse::new_error(request.stream_id),
+            ));
+        }
     }
 
     fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
+        if !self.files_allowed {
+            return;
+        }
         let data = if response.is_error() || response.data().len() > FETCH_CHUNK_BYTES as usize {
             None
         } else {
@@ -3790,7 +3909,7 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_remote_file_list(&mut self, files: &[FileDescriptor], clip_data_id: Option<u32>) {
-        if !self.mode.allow_remote_to_local() {
+        if !self.files_allowed || !self.mode.allow_remote_to_local() {
             return;
         }
         let entries: Vec<RemoteFileEntry> = files
@@ -3953,6 +4072,7 @@ mod tests {
             local_clip: local_clip.clone(),
             tmp: "/tmp".into(),
             mode: ClipboardMode::Bidirectional,
+            files_allowed: true,
         };
         for stream_id in 0..129 {
             backend.queue_file_contents_response(FileContentsRequest {
@@ -4335,6 +4455,43 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     #[test]
+    fn gateway_drive_policy_keeps_text_but_never_requests_or_serves_file_data() {
+        use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatName};
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut backend = MacClipboardBackend {
+            tx,
+            local_clip: Default::default(),
+            tmp: String::new(),
+            mode: ClipboardMode::Bidirectional,
+            files_allowed: false,
+        };
+        assert!(backend.client_capabilities().is_empty());
+        let file_format = ClipboardFormat::new(ClipboardFormatId(0xc123))
+            .with_name(ClipboardFormatName::FILE_LIST);
+        backend.on_remote_copy(&[
+            file_format,
+            ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+        ]);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClipSignal::InitiatePaste(ClipboardFormatId::CF_UNICODETEXT)
+        ));
+        backend.on_remote_file_list(&[], None);
+        assert!(rx.try_recv().is_err());
+        backend.on_file_contents_request(FileContentsRequest {
+            stream_id: 7,
+            index: 0,
+            flags: FileContentsFlags::SIZE,
+            position: 0,
+            requested_size: 8,
+            data_id: None,
+        });
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClipSignal::SubmitFileContents(resp) if resp.is_error() && resp.stream_id() == 7)
+        );
+    }
+
+    #[test]
     fn dvc_rejects_large_messages_before_collecting_fragments() {
         use ironrdp_dvc::pdu::{
             CreateRequestPdu, DataFirstCompressedPdu, DataFirstPdu, DrdynvcDataPdu,
@@ -4592,6 +4749,7 @@ mod tests {
         SessionConfig {
             host: "example.test".to_string(),
             port: 3389,
+            gateway: None,
             username: "user".to_string(),
             password: "password".to_string(),
             domain: None,
@@ -4612,6 +4770,79 @@ mod tests {
             wake_mac: None,
             keep_alive: false,
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_gateway_never_falls_back_to_the_reachable_target() {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let mut config = test_session_config(GraphicsMode::default(), false);
+        config.host = "127.0.0.1".into();
+        config.port = target.local_addr().unwrap().port();
+        config.gateway = Some(super::GatewayConfig {
+            endpoint: "http://invalid".into(),
+            username: "gw-user".into(),
+            password: "gw-pw".into(),
+        });
+        config.reconnect = true;
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let (event_tx, events) = std::sync::mpsc::channel();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::run(
+                config,
+                crate::SharedFramebuffer::new(),
+                rx,
+                Default::default(),
+                Box::new(move |event| event_tx.send(event).unwrap()),
+            ),
+        )
+        .await
+        .expect("a misconfigured gateway must stop immediately");
+        assert!(
+            matches!(events.try_recv(), Ok(super::SessionEvent::Error(msg)) if msg.contains("RD Gateway"))
+        );
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn gateway_revocation_or_idle_limit_stops_reconnect_even_if_io_looks_transient() {
+        use super::{after_active_session, Outcome, SessionEnd, TerminalEvent};
+        let mut config = test_session_config(GraphicsMode::default(), false);
+        config.reconnect = true;
+        for reason in [
+            "unexpected end of file",
+            "writer queue closed",
+            "reactivation ended",
+        ] {
+            let revoked = after_active_session(
+                SessionEnd::Disconnected(reason.into()),
+                &config,
+                true,
+                false,
+            );
+            assert!(
+                matches!(revoked, Outcome::Fail { reason, event: TerminalEvent::Disconnected } if reason == super::gateway::AUTHORIZATION_ENDED)
+            );
+            let interrupted = after_active_session(
+                SessionEnd::Disconnected(reason.into()),
+                &config,
+                false,
+                false,
+            );
+            assert!(matches!(interrupted, Outcome::Retry { .. }));
+        }
+        assert!(matches!(
+            after_active_session(SessionEnd::GatewayIdleTimeout, &config, false, true),
+            Outcome::Fail { .. }
+        ));
+        assert!(matches!(
+            after_active_session(SessionEnd::UserQuit, &config, true, true),
+            Outcome::Stop
+        ));
     }
 
     #[tokio::test]
@@ -4733,6 +4964,7 @@ mod tests {
             local_clip,
             tmp: "/tmp".to_string(),
             mode: ClipboardMode::Bidirectional,
+            files_allowed: true,
         };
 
         backend.on_format_list_response(false);
@@ -4761,6 +4993,7 @@ mod tests {
             local_clip,
             tmp: "/tmp".to_string(),
             mode: ClipboardMode::Bidirectional,
+            files_allowed: true,
         };
 
         backend.on_format_list_response(true);
@@ -4794,6 +5027,7 @@ mod tests {
             local_clip: std::sync::Arc::new(std::sync::Mutex::new(state)),
             tmp: "/tmp".to_string(),
             mode: ClipboardMode::Bidirectional,
+            files_allowed: true,
         };
 
         for stream_id in 1..=64 {
@@ -4853,12 +5087,14 @@ mod tests {
             local_clip: client_state.clone(),
             tmp: "/tmp".to_string(),
             mode: ClipboardMode::Bidirectional,
+            files_allowed: true,
         }));
         let server = CliprdrServer::new(Box::new(MacClipboardBackend {
             tx: server_tx,
             local_clip: server_state,
             tmp: "/tmp".to_string(),
             mode: ClipboardMode::Bidirectional,
+            files_allowed: true,
         }));
 
         let mut client = StaticVirtualChannel::new(client);
@@ -5253,6 +5489,7 @@ mod tests {
             local_clip,
             tmp: "/tmp".to_string(),
             mode: ClipboardMode::Bidirectional,
+            files_allowed: true,
         };
 
         backend.on_format_list_response(true);
@@ -5287,6 +5524,7 @@ mod tests {
             local_clip: local_clip.clone(),
             tmp: "/tmp".to_string(),
             mode: ClipboardMode::Bidirectional,
+            files_allowed: true,
         };
 
         backend.on_format_data_request(FormatDataRequest {

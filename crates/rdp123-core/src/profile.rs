@@ -168,6 +168,100 @@ impl AuthenticationMode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GatewaySettings {
+    pub server: String,
+    pub use_pc_credentials: bool,
+    pub username: String,
+    pub password_policy: PasswordPolicy,
+}
+
+impl Default for GatewaySettings {
+    fn default() -> Self {
+        Self {
+            server: String::new(),
+            use_pc_credentials: false,
+            username: String::new(),
+            password_policy: PasswordPolicy::AlwaysAsk,
+        }
+    }
+}
+
+impl GatewaySettings {
+    /// Bind saved credentials to their recipient, even if a profile is retargeted.
+    pub fn keychain_account(&self, connection_id: &str) -> String {
+        format!(
+            "{}:{connection_id}:{}:{}:{}",
+            connection_id.len(),
+            self.server.len(),
+            self.server,
+            self.username
+        )
+    }
+
+    fn validate(&self, auth: AuthenticationMode) -> Result<()> {
+        parse_gateway_endpoint(&self.server)?;
+        if self.use_pc_credentials {
+            if auth != AuthenticationMode::Password {
+                bail!(
+                    "Use separate RD Gateway credentials with Microsoft Entra web authentication."
+                );
+            }
+        } else {
+            validate_label("RD Gateway username", &self.username)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn parse_gateway_endpoint(endpoint: &str) -> Result<(&str, u16)> {
+    let invalid = || {
+        anyhow::anyhow!(
+            "Enter an RD Gateway hostname and optional port, for example gateway.example.com:443."
+        )
+    };
+    let (host, port) = if let Some(v6) = endpoint.strip_prefix('[') {
+        let (addr, rest) = v6.split_once(']').ok_or_else(invalid)?;
+        addr.parse::<std::net::Ipv6Addr>().map_err(|_| invalid())?;
+        (
+            addr,
+            if rest.is_empty() {
+                None
+            } else {
+                Some(rest.strip_prefix(':').ok_or_else(invalid)?)
+            },
+        )
+    } else {
+        let (host, port) = endpoint
+            .split_once(':')
+            .map_or((endpoint, None), |(h, p)| (h, Some(p)));
+        if host.len() > 253
+            || !host.trim_end_matches('.').split('.').all(|s| {
+                !s.is_empty()
+                    && s.len() <= 63
+                    && !s.starts_with('-')
+                    && !s.ends_with('-')
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+            || host.ends_with("..")
+        {
+            return Err(invalid());
+        }
+        (host, port)
+    };
+    let port = match port {
+        None => 443,
+        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => p
+            .parse::<u16>()
+            .ok()
+            .filter(|v| *v != 0)
+            .ok_or_else(invalid)?,
+        _ => return Err(invalid()),
+    };
+    Ok((host, port))
+}
+
 fn default_true() -> bool {
     true
 }
@@ -178,6 +272,8 @@ fn default_reconnect_rate() -> u32 {
 /// RDP-specific options (ignored for SSH connections).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RdpOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<GatewaySettings>,
     /// Password/CredSSP or Microsoft Entra web authentication.
     #[serde(default)]
     pub authentication: AuthenticationMode,
@@ -231,6 +327,7 @@ pub struct RdpOptions {
 impl Default for RdpOptions {
     fn default() -> Self {
         Self {
+            gateway: None,
             authentication: AuthenticationMode::default(),
             color_quality: ColorQuality::default(),
             compression: true,
@@ -301,6 +398,11 @@ impl Connection {
         validate_label("connection id", &self.id)?;
         validate_label("connection name", &self.name)?;
         validate_host(&self.host)?;
+        if self.kind == ConnectionKind::Rdp {
+            if let Some(gateway) = &self.rdp.gateway {
+                gateway.validate(self.rdp.authentication)?;
+            }
+        }
         if self.port == 0 {
             bail!("port must be between 1 and 65535");
         }
@@ -684,6 +786,83 @@ impl ProfileStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_profiles_remain_direct_and_gateway_settings_round_trip() {
+        let mut c = Connection::new("Desk", ConnectionKind::Rdp);
+        c.host = "private.internal".into();
+        let legacy = serde_json::to_value(&c).unwrap();
+        assert!(legacy["rdp"].get("gateway").is_none());
+        assert!(serde_json::from_value::<Connection>(legacy)
+            .unwrap()
+            .rdp
+            .gateway
+            .is_none());
+        let gw = GatewaySettings {
+            server: "rdg.example.test:443".into(),
+            username: "alice@example.test".into(),
+            ..Default::default()
+        };
+        assert_eq!(gw.password_policy, PasswordPolicy::AlwaysAsk);
+        c.rdp.gateway = Some(gw.clone());
+        c.validate().unwrap();
+        let encoded = serde_json::to_value(&c).unwrap();
+        assert!(encoded["rdp"]["gateway"].get("password").is_none());
+        assert_eq!(
+            serde_json::from_value::<Connection>(encoded)
+                .unwrap()
+                .rdp
+                .gateway,
+            Some(gw)
+        );
+    }
+
+    #[test]
+    fn gateway_endpoint_and_credentials_are_validated_independently() {
+        let mut gw = GatewaySettings {
+            username: "user".into(),
+            ..Default::default()
+        };
+        for server in [
+            "gateway",
+            "rdg.example.test:8443",
+            "[2001:db8::1]:443",
+            "192.0.2.12",
+        ] {
+            gw.server = server.into();
+            gw.validate(AuthenticationMode::EntraWeb).unwrap();
+        }
+        for bad in [
+            "",
+            "https://gw",
+            "gw/path",
+            "user@gateway",
+            "gw:0",
+            "gw:65536",
+            "gw:",
+            "gw?x",
+            "gw\\evil",
+            "[::1]:443/path",
+            "gw\nname",
+        ] {
+            gw.server = bad.into();
+            assert!(
+                gw.validate(AuthenticationMode::Password).is_err(),
+                "{bad:?}"
+            );
+        }
+        gw.server = "rdg.example.test".into();
+        let account = gw.keychain_account("profile1");
+        assert_ne!(account, gw.keychain_account("profile2"));
+        gw.username = "other".into();
+        assert_ne!(account, gw.keychain_account("profile1"));
+        gw.username = "user".into();
+        gw.server = "other.example.test".into();
+        assert_ne!(account, gw.keychain_account("profile1"));
+        gw.use_pc_credentials = true;
+        assert!(gw.validate(AuthenticationMode::EntraWeb).is_err());
+        gw.validate(AuthenticationMode::Password).unwrap();
+    }
 
     #[test]
     fn remembered_password_survives_settings_saves_until_explicitly_changed() {

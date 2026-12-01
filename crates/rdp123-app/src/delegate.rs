@@ -17,9 +17,10 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{ns_string, NSNotification, NSObject, NSObjectProtocol, NSString};
 
+use rdp123_core::session::GatewayConfig;
 use rdp123_core::{
     secrets, spawn_session, terminal, AuthenticationMode, Connection, ConnectionKind,
-    PasswordPolicy, ProfileStore, SessionConfig, SessionEvent,
+    GatewaySettings, PasswordPolicy, ProfileStore, SessionConfig, SessionEvent,
 };
 
 use crate::settings::SettingsController;
@@ -410,7 +411,12 @@ impl AppDelegate {
         }
 
         // Default the checkbox to on for "remember" connections.
-        let (password, save) = ui::prompt_password(mtm, &connection.name, remember)?;
+        let (password, save) = ui::prompt_password(
+            mtm,
+            &connection.name,
+            "Enter the password for this connection.",
+            Some(remember),
+        )?;
         if save {
             if let Err(e) = secrets::store_password(&connection.id, &password) {
                 ui::show_error(mtm, "Could not save password", &format!("{e:#}"));
@@ -424,6 +430,71 @@ impl AppDelegate {
             }
         }
         Some(password)
+    }
+
+    fn resolve_gateway(
+        &self,
+        mtm: MainThreadMarker,
+        connection: &Connection,
+        gateway: &GatewaySettings,
+        pc_password: &str,
+    ) -> Option<GatewayConfig> {
+        let (username, password) = if gateway.use_pc_credentials {
+            if connection.rdp.authentication != AuthenticationMode::Password
+                || connection.username.trim().is_empty()
+            {
+                ui::show_error(mtm, "RD Gateway sign-in", "Enter a PC username and use password authentication, or select separate gateway credentials.");
+                return None;
+            }
+            (
+                gateway_pc_username(&connection.username, connection.domain.as_deref()),
+                pc_password.to_owned(),
+            )
+        } else {
+            let remember = gateway.password_policy == PasswordPolicy::Remember;
+            let account = gateway.keychain_account(&connection.id);
+            let saved = if remember {
+                match secrets::load_gateway_password(&account) {
+                    Ok(saved) => saved,
+                    Err(e) => {
+                        ui::show_error(mtm, "Could not read gateway password", &format!("{e:#}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let password = match saved {
+                Some(password) => password,
+                None => {
+                    let mut message = format!(
+                        "Enter the gateway password for {} at {}.",
+                        gateway.username, gateway.server
+                    );
+                    if remember {
+                        message.push_str(" It will be saved in Keychain.");
+                    }
+                    let (password, _) =
+                        ui::prompt_password(mtm, "RD Gateway sign-in", &message, None)?;
+                    if remember {
+                        if let Err(e) = secrets::store_gateway_password(&account, &password) {
+                            ui::show_error(
+                                mtm,
+                                "Could not save gateway password",
+                                &format!("{e:#}"),
+                            );
+                        }
+                    }
+                    password
+                }
+            };
+            (gateway.username.clone(), password)
+        };
+        Some(GatewayConfig {
+            endpoint: gateway.server.clone(),
+            username,
+            password,
+        })
     }
 
     fn open_rdp(&self, connection: Connection) {
@@ -462,6 +533,16 @@ impl AppDelegate {
             AuthenticationMode::Password | AuthenticationMode::EntraWeb => String::new(),
         };
 
+        let gateway = match &connection.rdp.gateway {
+            Some(gateway) => Some(
+                match self.resolve_gateway(mtm, &connection, gateway, &password) {
+                    Some(config) => config,
+                    None => return,
+                },
+            ),
+            None => None,
+        };
+
         let window_id = {
             let mut state = self.ivars().borrow_mut();
             let id = state.next_id;
@@ -491,6 +572,7 @@ impl AppDelegate {
         let opts = &connection.rdp;
         let config = SessionConfig {
             host: connection.host.clone(),
+            gateway,
             port: connection.port,
             username: connection.username.clone(),
             password,
@@ -634,6 +716,9 @@ impl AppDelegate {
             SessionEvent::ClipboardFilesFailed(message) => {
                 controller.remote_file_preparation_failed(&message)
             }
+            SessionEvent::GatewayConsent { message, reply } => {
+                controller.request_gateway_consent(mtm, &message, reply);
+            }
             SessionEvent::CertificateApproval {
                 fingerprint,
                 is_change,
@@ -673,6 +758,13 @@ impl AppDelegate {
                 );
             }
         }
+    }
+}
+
+fn gateway_pc_username(username: &str, domain: Option<&str>) -> String {
+    match domain.filter(|value| !value.is_empty()) {
+        Some(domain) if !username.contains(['\\', '@']) => format!("{domain}\\{username}"),
+        _ => username.to_owned(),
     }
 }
 
@@ -739,6 +831,21 @@ fn install_main_menu(mtm: MainThreadMarker) {
 #[cfg(test)]
 mod tests {
     use super::{terminal_session_presentation, TerminalSessionKind, TerminalSessionPresentation};
+
+    #[test]
+    fn gateway_reuse_preserves_explicit_account_domains() {
+        use super::gateway_pc_username;
+        assert_eq!(gateway_pc_username("alice", Some("ACME")), r"ACME\alice");
+        assert_eq!(
+            gateway_pc_username(r"LAB\alice", Some("ACME")),
+            r"LAB\alice"
+        );
+        assert_eq!(
+            gateway_pc_username("alice@example.test", Some("ACME")),
+            "alice@example.test"
+        );
+        assert_eq!(gateway_pc_username("alice", None), "alice");
+    }
 
     #[test]
     fn terminal_failures_do_not_leave_a_frozen_session_inline() {

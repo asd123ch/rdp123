@@ -15,7 +15,8 @@ use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSEvent,
     NSEventModifierFlags, NSFont, NSLineBreakMode, NSModalResponse, NSPasteboard,
     NSPasteboardTypeString, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen, NSTextField,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{NSNotification, NSObjectProtocol, NSString, NSTimer, NSURL};
 use objc2_quartz_core::kCAFilterLinear;
@@ -148,6 +149,7 @@ pub struct WindowControllerIvars {
     status_label: RefCell<Option<Retained<NSTextField>>>,
     status_spinner: RefCell<Option<Retained<NSProgressIndicator>>>,
     terminal_alert: RefCell<Option<Retained<NSAlert>>>,
+    gateway_notice: RefCell<Option<Retained<NSAlert>>>,
     terminal_timer: RefCell<Option<Retained<NSTimer>>>,
     clipboard_status_timer: RefCell<Option<Retained<NSTimer>>>,
     web_auth: RefCell<Option<Retained<WebAuthController>>>,
@@ -210,6 +212,7 @@ define_class!(
 
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
+            self.end_gateway_notice();
             if let Some(timer) = self.ivars().timer.borrow_mut().take() {
                 timer.invalidate();
             }
@@ -629,10 +632,54 @@ impl WindowController {
         }
     }
 
+    pub fn request_gateway_consent(
+        &self,
+        mtm: MainThreadMarker,
+        message: &str,
+        reply: std::sync::mpsc::Sender<bool>,
+    ) {
+        let Some(window) = self.ivars().window.borrow().clone() else {
+            return;
+        };
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str("RD Gateway access notice"));
+        alert.setInformativeText(&NSString::from_str(
+            "Review the gateway's notice before connecting.",
+        ));
+        let scroll = NSTextView::scrollableTextView(mtm);
+        scroll.setFrame(ui::rect(420.0, 150.0));
+        let Some(text) = scroll
+            .documentView()
+            .and_then(|v| v.downcast::<NSTextView>().ok())
+        else {
+            return;
+        };
+        text.setEditable(false);
+        text.setString(&NSString::from_str(message));
+        alert.setAccessoryView(Some(&scroll));
+        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+        alert.addButtonWithTitle(&NSString::from_str("Accept"));
+        *self.ivars().gateway_notice.borrow_mut() = Some(alert.clone());
+        let controller = self.retain();
+        let completion = RcBlock::new(move |response: NSModalResponse| {
+            controller.ivars().gateway_notice.borrow_mut().take();
+            let _ = reply.send(response == objc2_app_kit::NSAlertSecondButtonReturn);
+        });
+        alert.beginSheetModalForWindow_completionHandler(&window, Some(&completion));
+    }
+
+    fn end_gateway_notice(&self) {
+        let notice = self.ivars().gateway_notice.borrow_mut().take();
+        if let (Some(window), Some(notice)) = (self.ivars().window.borrow().as_ref(), notice) {
+            window.endSheet(&notice.window());
+        }
+    }
+
     /// Present a document-modal failure sheet. Unlike `NSAlert::runModal`, this
     /// blocks only the ended session window; the OK button and automatic close
     /// both finish the sheet through AppKit's supported modal-session path.
     pub fn show_terminal_sheet(&self, mtm: MainThreadMarker, heading: &str, message: &str) {
+        self.end_gateway_notice();
         if self.ivars().terminal_alert.borrow().is_some() {
             return;
         }

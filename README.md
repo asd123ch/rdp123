@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.7.8" src="https://img.shields.io/badge/version-0.7.8-2f81f7">
+  <img alt="Version 0.7.9" src="https://img.shields.io/badge/version-0.7.9-2f81f7">
   <a href="LICENSE"><img alt="GNU AGPL v3.0" src="https://img.shields.io/badge/license-AGPLv3-3da639"></a>
   <img alt="macOS 11 or newer" src="https://img.shields.io/badge/macOS-11%2B-black">
   <img alt="Rust 1.94 or newer" src="https://img.shields.io/badge/Rust-1.94%2B-b7410e">
@@ -60,6 +60,7 @@ H.264, can be enabled per connection.
 - Use non-US keyboard layouts and optional Mac-style ⌘ shortcuts.
 - Configure automatic reconnect, Wake on LAN, and optional session keep-alive.
 - Sign in with a password or Microsoft Entra web authentication.
+- Reach an internal PC through a Microsoft Remote Desktop Gateway (RD Gateway).
 - Create and duplicate RDP or SSH profiles in native Settings.
 - Open SSH connections in your preferred terminal using existing keys and config.
 
@@ -235,10 +236,30 @@ Audio plays on the Mac by default. Wake on LAN uses the host's MAC address;
 
 **Revert** discards edits; switching profiles with unsaved changes asks first.
 **Duplicate** creates an independent profile with a "Copy" suffix, including any
-saved password. The copy requires its own server-key trust confirmation.
+saved PC password. A separate gateway password and server-key approval are
+not copied.
 The **About** tab shows the installed version and libraries.
 
 </details>
+
+### RD Gateway
+
+Under **Settings → Connections**, enter the internal PC's **Host** and **Port**.
+Enable **Use RD Gateway** and enter the gateway hostname, such as
+`gateway.example.com`. HTTPS uses port 443 unless you specify another port.
+The gateway connects to the internal PC. RDP123 never falls back to a direct
+connection if the gateway fails.
+
+Choose **Separate credentials** for a gateway username and password, or
+**Use remote PC credentials** to reuse a password-based PC login. Microsoft
+Entra web sign-in is for the PC only and requires separate gateway credentials.
+The gateway certificate must match its hostname and chain to a trusted root
+on the Mac. The PC's server-key prompt is separate.
+
+Gateway policies take precedence over profile settings. If the gateway blocks
+drive redirection, RDP123 blocks file copies but still allows text unless the
+gateway also blocks the clipboard. A gateway idle limit takes precedence over
+**Keep session awake** and automatic reconnect.
 
 ### Clipboard and speech to text
 
@@ -263,7 +284,8 @@ waits for Windows to confirm the matching clipboard text, then sends Ctrl+V.
 
 - Connection names, hosts, options, and pinned server keys:
   `~/Library/Application Support/ch.asd123.RDP123/connections.json`.
-- Passwords: macOS Keychain service `ch.asd123.rdp123`, never the profile file.
+- Saved passwords: macOS Keychain, never the profile file. RDP123 stores PC
+  passwords and separate gateway passwords under different services.
 
 ### SSH terminals
 
@@ -352,8 +374,9 @@ workaround is described in
 
 - No telemetry, analytics, crash reporting, advertising, tracking, accounts,
   automatic downloads, hosted control plane, or hidden background listener.
-- No data is sent to the developer. RDP connects only to the configured host;
-  SSH invokes the local client; Entra mode contacts
+- No data is sent to the developer. RDP connects to the configured PC
+  directly or through the gateway selected for that profile. SSH invokes the
+  local client. Entra mode contacts
   `login.microsoftonline.com` for Microsoft authentication and its RDP token.
 - The update check requests the latest release from `api.github.com` once a
   day. It sends only the app version in its user agent and can be turned off.
@@ -396,8 +419,9 @@ Microsoft Entra login uses the system WebKit framework only while authenticating
 
 ## Known limitations
 
-- Tested primarily with current Windows 10/11 hosts over direct connections;
-  RDS farms and gateways may have rough edges.
+- RD Gateway supports password sign-in over HTTPS. Browser-based sign-in and
+  smart cards at the gateway are not supported. Wake on LAN is available on
+  direct connections only.
 - Entra authentication currently targets the public Microsoft cloud; sovereign
   cloud endpoints are not configurable.
 - External speech-to-text shortcuts must not include the macOS modifier mapped

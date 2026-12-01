@@ -24,6 +24,7 @@ ironrdp-rdpdr.workspace = true
 ironrdp-pdu.workspace = true
 ironrdp-core.workspace = true
 ironrdp-tokio.workspace = true
+ironrdp-mstsgu.workspace = true
 ironrdp-egfx.workspace = true
 
 tokio.workspace = true
@@ -47,6 +48,19 @@ sha2.workspace = true
 base64.workspace = true
 url.workspace = true
 cpal = "0.18"
+
+[dev-dependencies]
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
+ironrdp-mstsgu = { workspace = true, features = ["test-support"] }
+futures-util = "0.3"
+http-body-util = "0.1.4"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-tungstenite = "0.29"
+
+[[test]]
+name = "gateway_protocol"
+path = "../../vendor/ironrdp-mstsgu/tests/consent.rs"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true

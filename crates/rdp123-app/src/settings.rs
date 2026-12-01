@@ -36,8 +36,8 @@ use objc2_foundation::{
 
 use rdp123_core::{
     secrets, AudioMode, AuthenticationMode, ClipboardMode, ColorQuality, Connection,
-    ConnectionKind, Document, GraphicsMode, PasswordPolicy, ProfileStore, ResolutionMode,
-    ScalingLevel, TerminalKind,
+    ConnectionKind, Document, GatewaySettings, GraphicsMode, PasswordPolicy, ProfileStore,
+    ResolutionMode, ScalingLevel, TerminalKind,
 };
 
 use crate::ui::{self, UnsavedChoice};
@@ -133,6 +133,15 @@ fn index_of<T: PartialEq>(items: &[T], value: &T) -> isize {
     items.iter().position(|v| v == value).unwrap_or(0) as isize
 }
 
+fn saved_gateway_account(connection: &Connection) -> Option<String> {
+    connection
+        .rdp
+        .gateway
+        .as_ref()
+        .filter(|gw| !gw.use_pc_credentials && gw.password_policy == PasswordPolicy::Remember)
+        .map(|gw| gw.keychain_account(&connection.id))
+}
+
 type Field = RefCell<Option<Retained<NSTextField>>>;
 type Secure = RefCell<Option<Retained<NSSecureTextField>>>;
 type Popup = RefCell<Option<Retained<NSPopUpButton>>>;
@@ -175,6 +184,16 @@ pub struct SettingsIvars {
     user: Field,
 
     // RDP
+    gateway_enabled: Check,
+    gateway_server: Field,
+    gateway_sign_in: Popup,
+    gateway_user: Field,
+    gateway_policy: Popup,
+    gateway_password: Secure,
+    gateway_header_count: Cell<usize>,
+    gateway_options: RefCell<Vec<Retained<NSView>>>,
+    gateway_separate: RefCell<Vec<Retained<NSView>>>,
+    gateway_secret: RefCell<Vec<Retained<NSView>>>,
     authentication: Popup,
     password: Secure,
     pw_policy: Popup,
@@ -389,6 +408,11 @@ define_class!(
             *self.ivars().document.borrow_mut() = document;
             if let Err(error) = secrets::delete_password(&connection.id) {
                 ui::show_error(self.mtm(), "Could not remove saved password", &format!("{error:#}"));
+            }
+            if let Some(account) = saved_gateway_account(&connection) {
+                if let Err(error) = secrets::delete_gateway_password(&account) {
+                    ui::show_error(self.mtm(), "Could not remove gateway password", &format!("{error:#}"));
+                }
             }
             self.ivars().selected.set(-1);
             self.ivars().dirty.set(false);
@@ -959,6 +983,8 @@ impl SettingsController {
 
         // RDP and SSH groups share the region below the common fields.
         let group_top = y;
+        self.ivars().gateway_header_count.set(common.len());
+        self.build_gateway_rows(mtm, parent, group_top);
 
         // ---- RDP group ----
         let mut rdp = Vec::new();
@@ -1166,6 +1192,56 @@ impl SettingsController {
         *self.ivars().common_group.borrow_mut() = common;
         *self.ivars().rdp_group.borrow_mut() = rdp;
         *self.ivars().ssh_group.borrow_mut() = ssh;
+    }
+
+    fn build_gateway_rows(&self, mtm: MainThreadMarker, parent: &NSView, mut y: f64) {
+        let iv = self.ivars();
+        let changed = sel!(authenticationChanged:);
+        let enabled = self.checkbox_fit(mtm, parent, FIELD_X, y, "Use RD Gateway", changed);
+        enabled.setToolTip(Some(&NSString::from_str(
+            "Connect to the remote PC through an HTTPS Remote Desktop Gateway.",
+        )));
+        *iv.gateway_enabled.borrow_mut() = Some(enabled);
+        y -= CHECKBOX_PITCH;
+        let mut options = iv.gateway_options.borrow_mut();
+        let server = self.text_row_g(mtm, parent, &mut y, "Gateway server:", &mut options);
+        server.setPlaceholderString(Some(&NSString::from_str("gateway.example.com[:port]")));
+        *iv.gateway_server.borrow_mut() = Some(server);
+        *iv.gateway_sign_in.borrow_mut() = Some(self.popup_row_g(
+            mtm,
+            parent,
+            &mut y,
+            "Gateway sign-in:",
+            &["Separate credentials", "Use remote PC credentials"],
+            changed,
+            &mut options,
+        ));
+        let mut separate = iv.gateway_separate.borrow_mut();
+        let user = self.text_row_g(mtm, parent, &mut y, "Gateway username:", &mut separate);
+        user.setPlaceholderString(Some(&NSString::from_str(
+            r"DOMAIN\user or user@example.com",
+        )));
+        *iv.gateway_user.borrow_mut() = Some(user);
+        *iv.gateway_policy.borrow_mut() = Some(self.popup_row_g(
+            mtm,
+            parent,
+            &mut y,
+            "Gateway password:",
+            &["Always ask", "Remember (Keychain)"],
+            changed,
+            &mut separate,
+        ));
+        let pass = self.secure_row_g(
+            mtm,
+            parent,
+            &mut y,
+            "Saved password:",
+            &mut iv.gateway_secret.borrow_mut(),
+        );
+        pass.setPlaceholderString(Some(&NSString::from_str(
+            "Leave blank to keep the saved password",
+        )));
+        *iv.gateway_password.borrow_mut() = Some(pass);
     }
 
     fn build_global_pane(&self, mtm: MainThreadMarker, parent: &NSView) {
@@ -1711,11 +1787,73 @@ impl SettingsController {
             b.setEnabled(has_selection);
         }
         let entra = self.popup_index(&self.ivars().authentication) == 1;
+        self.layout_gateway(has_selection && !is_ssh, entra);
         for v in self.ivars().password_auth_group.borrow().iter() {
             v.setHidden(!has_selection || is_ssh || entra);
         }
         for v in self.ivars().entra_auth_group.borrow().iter() {
             v.setHidden(!has_selection || is_ssh || !entra);
+        }
+    }
+
+    fn layout_gateway(&self, rdp: bool, entra: bool) {
+        let iv = self.ivars();
+        let enabled = rdp && self.check_on(&iv.gateway_enabled);
+        if let Some(sign_in) = iv.gateway_sign_in.borrow().as_ref() {
+            if entra {
+                sign_in.selectItemAtIndex(0);
+            }
+            sign_in.setEnabled(!entra);
+        }
+        let separate = enabled && self.popup_index(&iv.gateway_sign_in) == 0;
+        let remember = separate && self.popup_index(&iv.gateway_policy) == 1;
+        let sections = [
+            (&iv.gateway_options, enabled, 2),
+            (&iv.gateway_separate, separate, 2),
+            (&iv.gateway_secret, remember, 1),
+        ];
+        let Some(form) = iv.connection_form.borrow().as_ref().cloned() else {
+            return;
+        };
+        let rows: u8 = sections
+            .iter()
+            .filter(|(_, visible, _)| *visible)
+            .map(|(_, _, rows)| rows)
+            .sum();
+        let height = FORM_H + if rdp { CHECKBOX_PITCH } else { 0.0 } + f64::from(rows) * PITCH;
+        let diff = height - form.frame().size.height;
+        let scroll = form.visibleRect().origin;
+        let shift = |v: &NSView| {
+            if diff != 0.0 {
+                let pos = v.frame().origin;
+                v.setFrameOrigin(CGPoint::new(pos.x, pos.y + diff));
+            }
+        };
+        // Grow above Authentication so the remaining RDP and SSH rows retain
+        // their shared coordinates. Keep the same offset from the document top.
+        if diff != 0.0 {
+            form.setFrameSize(CGSize::new(form.frame().size.width, height));
+            for view in iv
+                .common_group
+                .borrow()
+                .iter()
+                .take(iv.gateway_header_count.get())
+            {
+                shift(view);
+            }
+        }
+        if let Some(button) = iv.gateway_enabled.borrow().as_ref() {
+            button.setHidden(!rdp);
+            shift(button);
+        }
+        for (group, visible, _) in sections {
+            for view in group.borrow().iter() {
+                view.setHidden(!visible);
+                shift(view);
+            }
+        }
+        if diff != 0.0 {
+            form.scrollPoint(CGPoint::new(scroll.x, (scroll.y + diff).max(0.0)));
         }
     }
 
@@ -1806,7 +1944,7 @@ impl SettingsController {
         let iv = self.ivars();
         if iv.selected.get() != row {
             if let Some(form) = iv.connection_form.borrow().as_ref() {
-                form.scrollPoint(CGPoint::new(0.0, FORM_H - (CH - 64.0)));
+                form.scrollPoint(CGPoint::new(0.0, form.frame().size.height - (CH - 64.0)));
             }
         }
 
@@ -1844,6 +1982,19 @@ impl SettingsController {
             None
         };
 
+        let gateway = conn.as_ref().and_then(|c| c.rdp.gateway.as_ref());
+        self.set_check(&iv.gateway_enabled, gateway.is_some());
+        self.set_field(&iv.gateway_server, gateway.map_or("", |g| &g.server));
+        self.set_popup(
+            &iv.gateway_sign_in,
+            isize::from(gateway.is_some_and(|g| g.use_pc_credentials)),
+        );
+        self.set_field(&iv.gateway_user, gateway.map_or("", |g| &g.username));
+        self.set_popup(
+            &iv.gateway_policy,
+            isize::from(gateway.is_some_and(|g| g.password_policy == PasswordPolicy::Remember)),
+        );
+        self.set_secure(&iv.gateway_password, "");
         if let Some(c) = conn {
             self.set_field(&iv.name, &c.name);
             self.set_field(&iv.host, &c.host);
@@ -1975,6 +2126,28 @@ impl SettingsController {
             );
             return false;
         };
+        let previous_gateway_account = saved_gateway_account(connection);
+        connection.rdp.gateway = (kind == ConnectionKind::Rdp
+            && self.check_on(&iv.gateway_enabled))
+        .then(|| {
+            let use_pc_credentials = authentication == AuthenticationMode::Password
+                && self.popup_index(&iv.gateway_sign_in) == 1;
+            GatewaySettings {
+                server: self.read_field(&iv.gateway_server).trim().to_owned(),
+                use_pc_credentials,
+                username: if use_pc_credentials {
+                    String::new()
+                } else {
+                    self.read_field(&iv.gateway_user).trim().to_owned()
+                },
+                password_policy: if !use_pc_credentials && self.popup_index(&iv.gateway_policy) == 1
+                {
+                    PasswordPolicy::Remember
+                } else {
+                    PasswordPolicy::AlwaysAsk
+                },
+            }
+        });
         connection.name = name;
         connection.kind = kind;
         connection.host = host;
@@ -2024,6 +2197,7 @@ impl SettingsController {
             return false;
         }
         let connection_id = connection.id.clone();
+        let gateway_account = saved_gateway_account(connection);
 
         if !self.save_document(&mut document) {
             return false;
@@ -2031,7 +2205,33 @@ impl SettingsController {
         let saved = &document.connections[row as usize];
         let remember_password = saved.rdp.authentication == AuthenticationMode::Password
             && saved.rdp.password_policy == PasswordPolicy::Remember;
+        if previous_gateway_account != gateway_account {
+            if let Some(old) = previous_gateway_account {
+                if let Err(error) = secrets::delete_gateway_password(&old) {
+                    ui::show_error(
+                        self.mtm(),
+                        "Could not remove previous gateway password",
+                        &format!("{error:#}"),
+                    );
+                    return false;
+                }
+            }
+        }
         *iv.document.borrow_mut() = document;
+        if let Some(account) = gateway_account {
+            let password = self.read_secure(&iv.gateway_password);
+            if !password.is_empty() {
+                if let Err(error) = secrets::store_gateway_password(&account, &password) {
+                    ui::show_error(
+                        self.mtm(),
+                        "Could not save gateway password",
+                        &format!("{error:#}"),
+                    );
+                    return false;
+                }
+            }
+        }
+        self.set_secure(&iv.gateway_password, "");
         let password_result = if !remember_password {
             secrets::delete_password(&connection_id)
         } else if !password.is_empty() {

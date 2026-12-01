@@ -7,8 +7,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlert, NSAlertStyle, NSButton, NSControlStateValueOff, NSControlStateValueOn, NSCursor,
-    NSImage, NSSecureTextField, NSView,
+    NSAlert, NSAlertStyle, NSControlStateValueOff, NSControlStateValueOn, NSCursor, NSImage,
+    NSSecureTextField,
 };
 use objc2_core_foundation::{
     CFDictionary, CFNumber, CFRetained, CFString, CGFloat, CGPoint, CGRect, CGSize,
@@ -334,53 +334,36 @@ pub fn make_hidden_cursor() -> Option<Retained<NSCursor>> {
 }
 
 /// Prompt for a password. Returns `(password, save_to_keychain)`, or `None` on
-/// cancel. `default_save` sets the initial state of the "remember" checkbox.
+/// cancel. A fixed password policy does not show a "remember" checkbox.
 pub fn prompt_password(
     mtm: MainThreadMarker,
     title: &str,
-    default_save: bool,
+    message: &str,
+    default_save: Option<bool>,
 ) -> Option<(String, bool)> {
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(
-        "Enter the password for this connection.",
-    ));
+    alert.setInformativeText(&NSString::from_str(message));
     alert.addButtonWithTitle(&NSString::from_str("Connect"));
     alert.addButtonWithTitle(&NSString::from_str("Cancel"));
 
-    // Accessory: a secure field with a "remember" checkbox below it.
-    let container = NSView::initWithFrame(
-        NSView::alloc(mtm),
-        CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(280.0, 52.0)),
-    );
-    let field = NSSecureTextField::initWithFrame(
-        NSSecureTextField::alloc(mtm),
-        CGRect::new(CGPoint::new(0.0, 28.0), CGSize::new(280.0, 24.0)),
-    );
-    let check = unsafe {
-        NSButton::checkboxWithTitle_target_action(
-            &NSString::from_str("Save password to Keychain"),
-            None,
-            None,
-            mtm,
-        )
-    };
-    check.setFrame(CGRect::new(
-        CGPoint::new(0.0, 2.0),
-        CGSize::new(280.0, 20.0),
-    ));
-    check.setState(if default_save {
-        NSControlStateValueOn
-    } else {
-        NSControlStateValueOff
+    let field = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), rect(280.0, 24.0));
+    alert.setAccessoryView(Some(&field));
+    let check = default_save.and_then(|remember| {
+        alert.setShowsSuppressionButton(true);
+        let check = alert.suppressionButton()?;
+        check.setTitle(&NSString::from_str("Save password to Keychain"));
+        check.setState(if remember {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        Some(check)
     });
-    container.addSubview(&field);
-    container.addSubview(&check);
-    alert.setAccessoryView(Some(&container));
     alert.window().setInitialFirstResponder(Some(&field));
 
     if alert.runModal() == FIRST_BUTTON {
-        let save = check.state() == NSControlStateValueOn;
+        let save = check.is_some_and(|check| check.state() == NSControlStateValueOn);
         Some((field.stringValue().to_string(), save))
     } else {
         None

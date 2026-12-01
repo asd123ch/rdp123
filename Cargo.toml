@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.8"
+version = "0.7.9"
 edition = "2021"
 rust-version = "1.94"
 license = "AGPL-3.0-only"
@@ -27,6 +27,7 @@ ironrdp-rdpdr = "0.9"
 ironrdp-pdu = { version = "0.11", features = ["std"] }
 ironrdp-core = { version = "0.3", features = ["std"] }
 ironrdp-tokio = "0.12"
+ironrdp-mstsgu = { version = "0.1.0", features = ["rustls"] }
 # Graphics Pipeline (EGFX): AVC420/AVC444 via bundled OpenH264 (compiled from source,
 # so end users need no binary downloads).
 ironrdp-egfx = { version = "0.5", features = ["openh264-bundled"] }
@@ -114,6 +115,7 @@ strip = true
 
 # Keep unused smart-card support optional in the connector.
 [patch.crates-io]
+ironrdp-mstsgu = { path = "vendor/ironrdp-mstsgu" }
 ironrdp-connector = { path = "vendor/ironrdp-connector" }
 ironrdp-svc = { path = "vendor/ironrdp-svc" }
 ironrdp-dvc = { path = "vendor/ironrdp-dvc" }
