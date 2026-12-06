@@ -138,10 +138,7 @@ impl RdsAadClient {
         .context("timed out waiting for the RDS AAD authentication result")?
         {
             if let ironrdp_connector::ConnectorErrorKind::EntraAuth(code) = error.kind() {
-                bail!(
-                    "Microsoft Entra rejected the RDP sign-in ({})",
-                    auth_error(*code)
-                );
+                bail!("{}", auth_error(*code));
             }
             return Err(error.into());
         }
@@ -320,19 +317,69 @@ async fn decode_response<T: for<'de> Deserialize<'de>>(
         .with_context(|| format!("decoding the Microsoft {operation} response"))
 }
 
+const SIGN_IN_ERRORS: &[(u32, &str)] = &[
+    (0x8009_0308, "The sign-in token is invalid. Sign in again."),
+    (0x8007_0005, "The remote computer denied access."),
+    (
+        0xC000_005E,
+        "No sign-in server is available. Try again later.",
+    ),
+    (
+        0xC000_006D,
+        "The remote computer rejected your sign-in. Check your account details.",
+    ),
+    (
+        0xC000_006F,
+        "Your account cannot sign in at this time of day.",
+    ),
+    (
+        0xC000_0070,
+        "Your account cannot sign in from this computer.",
+    ),
+    (
+        0xC000_0071,
+        "Your password has expired. Change it before signing in again.",
+    ),
+    (
+        0xC000_0072,
+        "Your account is disabled. Contact your administrator.",
+    ),
+    (
+        0xC000_015B,
+        "Your account does not have permission to sign in through Remote Desktop on this computer.",
+    ),
+    (
+        0xC000_0193,
+        "Your account has expired. Contact your administrator.",
+    ),
+    (0xC000_0224, "Change your password before signing in again."),
+    (
+        0xC000_0234,
+        "Your account is locked. Try again later or contact your administrator.",
+    ),
+];
+
 fn auth_error(code: u32) -> String {
-    let label = match code {
-        0x8009_0308 => "invalid token",
-        0x8007_0005 => "access denied",
-        0xC000_006D => "logon failed",
-        0xC000_005E => "no logon servers available",
-        0xC000_006F => "invalid logon hours",
-        0xC000_0070 => "invalid workstation",
-        0xC000_0071 => "password expired",
-        0xC000_0072 => "account disabled",
-        _ => "unknown server error",
+    // HRESULT_FROM_NT sets FACILITY_NT_BIT on the original NTSTATUS.
+    let status = if code >> 28 == 0xD {
+        code & !0x1000_0000
+    } else {
+        code
     };
-    format!("{label}, 0x{code:08X}")
+    SIGN_IN_ERRORS
+        .iter()
+        .find(|(value, _)| *value == status)
+        .map(|(_, label)| (*label).to_owned())
+        .unwrap_or_else(|| {
+            format!("The remote computer rejected your Microsoft Entra sign-in (0x{code:08X}).")
+        })
+}
+
+/// Return only known local text, never the raw sign-in response.
+pub fn known_entra_reason(message: &str) -> Option<&'static str> {
+    SIGN_IN_ERRORS
+        .iter()
+        .find_map(|(_, label)| message.ends_with(label).then_some(*label))
 }
 
 #[derive(Deserialize)]
@@ -356,6 +403,16 @@ struct OAuthError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entra_explains_logon_rights_and_lockout() {
+        for code in [0xD000_015B, 0xC000_015B] {
+            assert!(auth_error(code).contains("permission to sign in through Remote Desktop"));
+        }
+        assert!(auth_error(0xD000_0234).contains("locked"));
+        assert!(auth_error(0xD000_0072).contains("disabled"));
+        assert!(auth_error(0xDEAD_BEEF).contains("0xDEADBEEF"));
+    }
 
     #[test]
     fn oauth_redirect_is_state_checked() {

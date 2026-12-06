@@ -216,6 +216,10 @@ impl GatewaySettings {
 }
 
 pub(crate) fn parse_gateway_endpoint(endpoint: &str) -> Result<(&str, u16)> {
+    parse_endpoint(endpoint, 443)
+}
+
+pub(crate) fn parse_endpoint(endpoint: &str, default_port: u16) -> Result<(&str, u16)> {
     let invalid = || {
         anyhow::anyhow!(
             "Enter an RD Gateway hostname and optional port, for example gateway.example.com:443."
@@ -251,7 +255,7 @@ pub(crate) fn parse_gateway_endpoint(endpoint: &str) -> Result<(&str, u16)> {
         (host, port)
     };
     let port = match port {
-        None => 443,
+        None => default_port,
         Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => p
             .parse::<u16>()
             .ok()

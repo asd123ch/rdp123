@@ -78,6 +78,7 @@ pub fn remove_window(window_id: u64) {
     DELEGATE.with(|d| {
         if let Some(delegate) = d.borrow().as_ref() {
             delegate.ivars().borrow_mut().windows.remove(&window_id);
+            delegate.ivars().borrow_mut().quick.remove(&window_id);
             delegate.update_activation_policy();
         }
     });
@@ -123,6 +124,8 @@ pub struct AppState {
     status_item: Option<Retained<NSStatusItem>>,
     settings: Option<Retained<SettingsController>>,
     windows: HashMap<u64, Retained<WindowController>>,
+    quick: HashMap<u64, Connection>,
+    errors: Vec<RecentError>,
     next_id: u64,
 }
 
@@ -204,6 +207,37 @@ define_class!(
             }
         }
 
+        #[unsafe(method(quickConnect:))]
+        fn quick_connect(&self, _sender: Option<&AnyObject>) {
+            NSApplication::sharedApplication(self.mtm()).activate();
+            if let Some((mut connection, password)) = ui::quick_connect(self.mtm()) {
+                connection.rdp.remember_size = false;
+                self.start_rdp(connection, password, None, true);
+            }
+        }
+
+        #[unsafe(method(saveQuick:))]
+        fn save_quick(&self, sender: &NSMenuItem) {
+            let profile = self
+                .ivars()
+                .borrow()
+                .quick
+                .get(&(sender.tag() as u64))
+                .cloned();
+            if let Some(mut c) = profile {
+                c.rdp.remember_size = true;
+                self.show_settings().review(c);
+            }
+        }
+
+        #[unsafe(method(recentErrors:))]
+        fn recent_errors(&self, _sender: Option<&AnyObject>) {
+            let (display, details) = error_report(&self.ivars().borrow().errors);
+            if ui::recent_errors(self.mtm(), &display, &details) {
+                self.ivars().borrow_mut().errors.clear();
+            }
+        }
+
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: Option<&AnyObject>) {
             self.show_settings();
@@ -246,6 +280,8 @@ impl AppDelegate {
             status_item: None,
             settings: None,
             windows: HashMap::new(),
+            quick: HashMap::new(),
+            errors: Vec::new(),
             next_id: 1,
         };
         let this = Self::alloc(mtm).set_ivars(RefCell::new(state));
@@ -309,6 +345,16 @@ impl AppDelegate {
             };
             let item = menu_item(mtm, &label, sel!(openConnection:), "");
             item.setTag(index as isize);
+            if connection.kind == ConnectionKind::Rdp
+                && self
+                    .ivars()
+                    .borrow()
+                    .windows
+                    .values()
+                    .any(|w| !w.has_ended() && w.connection_id() == connection.id)
+            {
+                item.setState(NSControlStateValueOn);
+            }
             let target: &AnyObject = self;
             unsafe { item.setTarget(Some(target)) };
             menu.addItem(&item);
@@ -316,6 +362,35 @@ impl AppDelegate {
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
+        let action = |title: &str, selector, tag| {
+            let item = menu_item(mtm, title, selector, "");
+            item.setTag(tag);
+            unsafe {
+                item.setTarget(Some(self));
+            }
+            menu.addItem(&item);
+        };
+        action("Quick Connect…", sel!(quickConnect:), 0);
+        {
+            let state = self.ivars().borrow();
+            let mut quick: Vec<_> = state.quick.iter().collect();
+            quick.sort_by_key(|(id, _)| **id);
+            for (&id, c) in quick {
+                if !connections.iter().any(|saved| saved.id == c.id)
+                    && state.windows.get(&id).is_some_and(|w| !w.has_ended())
+                {
+                    action(
+                        &format!("Save Quick Connection: {}…", c.name),
+                        sel!(saveQuick:),
+                        id as isize,
+                    );
+                }
+            }
+            if !state.errors.is_empty() {
+                action("Recent Connection Errors…", sel!(recentErrors:), 0);
+            }
+        }
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
         let settings = menu_item(mtm, "Settings…", sel!(openSettings:), ",");
         let target: &AnyObject = self;
         unsafe { settings.setTarget(Some(target)) };
@@ -543,6 +618,17 @@ impl AppDelegate {
             None => None,
         };
 
+        self.start_rdp(connection, password, gateway, false);
+    }
+
+    fn start_rdp(
+        &self,
+        connection: Connection,
+        password: String,
+        gateway: Option<GatewayConfig>,
+        quick: bool,
+    ) {
+        let mtm = self.mtm();
         let window_id = {
             let mut state = self.ivars().borrow_mut();
             let id = state.next_id;
@@ -646,6 +732,12 @@ impl AppDelegate {
             .borrow_mut()
             .windows
             .insert(window_id, controller.clone());
+        if quick {
+            self.ivars()
+                .borrow_mut()
+                .quick
+                .insert(window_id, connection);
+        }
         // A session window should appear in the Dock and ⌘-Tab so it can be
         // raised again; the app drops back to menu-bar-only when none are open.
         self.update_activation_policy();
@@ -668,7 +760,7 @@ impl AppDelegate {
         NSApplication::sharedApplication(mtm).setActivationPolicy(policy);
     }
 
-    fn show_settings(&self) {
+    fn show_settings(&self) -> Retained<SettingsController> {
         let mtm = self.mtm();
         let existing = self.ivars().borrow().settings.clone();
         let controller = match existing {
@@ -682,6 +774,7 @@ impl AppDelegate {
         };
         controller.show(mtm);
         NSApplication::sharedApplication(mtm).activate();
+        controller
     }
 
     fn handle_session_event(&self, window_id: u64, event: SessionEvent) {
@@ -733,53 +826,138 @@ impl AppDelegate {
                 reply,
             } => controller.begin_entra_sign_in(mtm, &authorization_url, redirect_uri, reply),
             SessionEvent::CertTrusted { fingerprint } => {
+                if let Some(c) = self.ivars().borrow_mut().quick.get_mut(&window_id) {
+                    c.cert_fingerprint = Some(fingerprint);
+                    return;
+                }
                 let store = self.ivars().borrow().store.clone();
                 if let Err(e) = store.set_fingerprint(&controller.connection_id(), &fingerprint) {
                     ui::show_error(mtm, "Could not save server key", &format!("{e:#}"));
                 }
             }
-            SessionEvent::Disconnected { reason } => {
-                end_session(mtm, &controller, TerminalSessionKind::Disconnected, &reason);
-            }
-            SessionEvent::ReconnectFailed { reason } => {
-                end_session(
-                    mtm,
-                    &controller,
-                    TerminalSessionKind::ReconnectFailed,
-                    &reason,
+            SessionEvent::Disconnected { reason } => self.end_session(
+                window_id,
+                &controller,
+                TerminalSessionKind::Disconnected,
+                &reason,
+            ),
+            SessionEvent::ReconnectFailed { reason } => self.end_session(
+                window_id,
+                &controller,
+                TerminalSessionKind::ReconnectFailed,
+                &reason,
+            ),
+            SessionEvent::Error(message) => self.end_session(
+                window_id,
+                &controller,
+                TerminalSessionKind::ConnectionError,
+                &message,
+            ),
+        }
+    }
+
+    fn end_session(
+        &self,
+        id: u64,
+        controller: &WindowController,
+        kind: TerminalSessionKind,
+        reason: &str,
+    ) {
+        controller.end_entra_sign_in();
+        match terminal_session_presentation(kind, reason) {
+            TerminalSessionPresentation::CloseSilently => controller.close(),
+            TerminalSessionPresentation::SheetAndClose { title, message } => {
+                use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle};
+                let time = NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
+                    &NSDate::date(),
+                    NSDateFormatterStyle::ShortStyle,
+                    NSDateFormatterStyle::MediumStyle,
                 );
-            }
-            SessionEvent::Error(message) => {
-                end_session(
-                    mtm,
-                    &controller,
-                    TerminalSessionKind::ConnectionError,
-                    &message,
-                );
+                let name = if self.ivars().borrow_mut().quick.remove(&id).is_some() {
+                    "Quick Connect".into()
+                } else {
+                    controller.title()
+                };
+                {
+                    let mut state = self.ivars().borrow_mut();
+                    state.errors.insert(
+                        0,
+                        RecentError {
+                            name,
+                            details: format!("{time} · {title}: {}", safe_reason(message)),
+                        },
+                    );
+                    state.errors.truncate(10);
+                }
+                controller.show_terminal_sheet(self.mtm(), title, message);
             }
         }
     }
+}
+
+struct RecentError {
+    name: String,
+    details: String,
+}
+
+fn error_report(errors: &[RecentError]) -> (String, String) {
+    let mut display = String::new();
+    let mut copy = format!("RDP123 {}\n", env!("CARGO_PKG_VERSION"));
+    for e in errors {
+        display.push_str(&format!("{}\n{}\n\n", e.name, e.details));
+        copy.push_str(&e.details);
+        copy.push('\n');
+    }
+    (display, copy)
+}
+
+// Server and operating system errors may contain addresses, paths or sign-in data.
+fn safe_reason(message: &str) -> &'static str {
+    if let Some(reason) = rdp123_core::known_entra_reason(message) {
+        return reason;
+    }
+    let m = message.to_lowercase();
+    for (needle, reason) in [
+        ("idle time", "The gateway idle time limit was reached."),
+        ("certificate", "The server certificate was not trusted."),
+        ("server key", "The server key could not be verified."),
+        (
+            "redirection policy",
+            "The gateway requires an unsupported redirection policy.",
+        ),
+        (
+            "device health",
+            "The gateway requires a device health check.",
+        ),
+        (
+            "rd gateway",
+            "Check the gateway address, credentials and access policy.",
+        ),
+        ("entra", "Microsoft Entra sign-in failed."),
+        (
+            "username",
+            "Check the username, password and account permissions.",
+        ),
+        ("sign-in", "The remote computer rejected the sign-in."),
+        ("authentication", "Authentication failed."),
+        ("lookup", "The host name could not be resolved."),
+        ("refused", "The remote computer refused the connection."),
+        ("timed out", "The connection timed out."),
+        ("in time", "The server did not respond in time."),
+        ("reach", "The remote computer could not be reached."),
+        ("closed", "The remote computer closed the connection."),
+    ] {
+        if m.contains(needle) {
+            return reason;
+        }
+    }
+    "The session could not continue. Check the network and remote computer."
 }
 
 fn gateway_pc_username(username: &str, domain: Option<&str>) -> String {
     match domain.filter(|value| !value.is_empty()) {
         Some(domain) if !username.contains(['\\', '@']) => format!("{domain}\\{username}"),
         _ => username.to_owned(),
-    }
-}
-
-fn end_session(
-    mtm: MainThreadMarker,
-    controller: &WindowController,
-    kind: TerminalSessionKind,
-    reason: &str,
-) {
-    controller.end_entra_sign_in();
-    match terminal_session_presentation(kind, reason) {
-        TerminalSessionPresentation::CloseSilently => controller.close(),
-        TerminalSessionPresentation::SheetAndClose { title, message } => {
-            controller.show_terminal_sheet(mtm, title, message);
-        }
     }
 }
 
@@ -831,6 +1009,28 @@ fn install_main_menu(mtm: MainThreadMarker) {
 #[cfg(test)]
 mod tests {
     use super::{terminal_session_presentation, TerminalSessionKind, TerminalSessionPresentation};
+
+    #[test]
+    fn copied_diagnostics_exclude_profile_and_untrusted_message() {
+        use super::*;
+        let raw = "RD Gateway internal.example token=secret clipboard private";
+        let errors = [RecentError {
+            name: "alice@pc".into(),
+            details: safe_reason(raw).into(),
+        }];
+        let (display, copy) = error_report(&errors);
+        assert!(display.contains("alice@pc"));
+        assert!(copy.contains("gateway"));
+        for value in ["alice", "internal", "secret", "clipboard", "private"] {
+            assert!(!copy.contains(value));
+        }
+        assert!(!safe_reason("secret").contains("secret"));
+        let reason = "Your account is disabled. Contact your administrator.";
+        assert_eq!(
+            safe_reason(&format!("Microsoft Entra RDP authentication: {reason}")),
+            reason
+        );
+    }
 
     #[test]
     fn gateway_reuse_preserves_explicit_account_domains() {

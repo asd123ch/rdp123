@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.7.9" src="https://img.shields.io/badge/version-0.7.9-2f81f7">
+  <img alt="Version 0.7.13" src="https://img.shields.io/badge/version-0.7.13-2f81f7">
   <a href="LICENSE"><img alt="GNU AGPL v3.0" src="https://img.shields.io/badge/license-AGPLv3-3da639"></a>
   <img alt="macOS 11 or newer" src="https://img.shields.io/badge/macOS-11%2B-black">
   <img alt="Rust 1.94 or newer" src="https://img.shields.io/badge/Rust-1.94%2B-b7410e">
@@ -61,7 +61,10 @@ H.264, can be enabled per connection.
 - Configure automatic reconnect, Wake on LAN, and optional session keep-alive.
 - Sign in with a password or Microsoft Entra web authentication.
 - Reach an internal PC through a Microsoft Remote Desktop Gateway (RD Gateway).
-- Create and duplicate RDP or SSH profiles in native Settings.
+- Find profiles by name, host or IP in Settings. Clear the search and drag
+  profiles to change their order in Settings and the menu bar.
+- Import a `.rdp` file for review, or use Quick Connect without saving a profile.
+- See open RDP windows marked in the menu and review recent connection errors.
 - Open SSH connections in your preferred terminal using existing keys and config.
 
 ## Requirements
@@ -238,6 +241,21 @@ Audio plays on the Mac by default. Wake on LAN uses the host's MAC address;
 **Duplicate** creates an independent profile with a "Copy" suffix, including any
 saved PC password. A separate gateway password and server-key approval are
 not copied.
+Use **Import .rdp…** in Connections to review the address, account, display,
+clipboard, audio and gateway settings before saving. Import never connects,
+runs commands or imports passwords. Check the destination yourself. RDP123
+does not verify file signatures. For an explicit gateway, enter the gateway
+username separately. Automatic gateway selection is not supported.
+
+**Quick Connect…** opens a temporary password-based RDP session. Use
+**Save Quick Connection** while the window is open to review and save a
+profile without the password. A checkmark identifies an open RDP window,
+including while it reconnects.
+
+**Recent Connection Errors…** appears after a failure. It keeps up to ten
+entries in memory until you clear them or quit. **Copy Details** excludes
+profile names, host addresses and raw server messages.
+
 The **About** tab shows the installed version and libraries.
 
 </details>

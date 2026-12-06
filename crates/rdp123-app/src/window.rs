@@ -904,37 +904,20 @@ impl WindowController {
                 .acknowledge_local_write(count);
             return;
         }
-        let files = pasteboard_file_paths(&pasteboard);
-        if !files.is_empty() {
-            let delivered = self.ivars().handle.borrow().as_ref().is_some_and(|handle| {
-                handle.try_command(SessionCommand::LocalClipboardFiles(files))
-            });
-            self.ivars()
-                .clipboard_tracker
-                .borrow_mut()
-                .record_attempt(count, delivered);
+        let command = pasteboard_command(&pasteboard);
+        if pasteboard.changeCount() != count {
             return;
         }
-        if let Some(text) = unsafe { pasteboard.stringForType(NSPasteboardTypeString) } {
-            let text = text.to_string();
-            if !text.is_empty() {
-                let delivered =
-                    self.ivars().handle.borrow().as_ref().is_some_and(|handle| {
-                        handle.try_command(SessionCommand::LocalClipboard(text))
-                    });
-                self.ivars()
-                    .clipboard_tracker
-                    .borrow_mut()
-                    .record_attempt(count, delivered);
-                return;
-            }
-        }
-        // Unsupported or empty clipboard contents cannot be redirected; avoid
-        // polling the same change forever.
+        let delivered = self
+            .ivars()
+            .handle
+            .borrow()
+            .as_ref()
+            .is_some_and(|handle| handle.try_command(command));
         self.ivars()
             .clipboard_tracker
             .borrow_mut()
-            .record_attempt(count, true);
+            .record_attempt(count, delivered);
     }
 }
 
@@ -976,6 +959,19 @@ fn even(v: f64) -> u16 {
     n & !1
 }
 
+fn pasteboard_command(pasteboard: &NSPasteboard) -> SessionCommand {
+    let files = pasteboard_file_paths(pasteboard);
+    if files.is_empty() {
+        // A new unsupported or empty selection revokes the previous offer.
+        let text = unsafe { pasteboard.stringForType(NSPasteboardTypeString) }
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        SessionCommand::LocalClipboard(text)
+    } else {
+        SessionCommand::LocalClipboardFiles(files)
+    }
+}
+
 /// File URLs currently on the pasteboard, as local paths.
 fn pasteboard_file_paths(pasteboard: &NSPasteboard) -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
@@ -1000,6 +996,43 @@ fn pasteboard_file_paths(pasteboard: &NSPasteboard) -> Vec<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::ClipboardChangeTracker;
+
+    #[test]
+    fn image_only_pasteboard_withdraws_finder_file_and_text_offers() {
+        use super::{
+            pasteboard_command, NSPasteboard, NSPasteboardTypeString, NSString, SessionCommand,
+        };
+        use objc2_foundation::NSData;
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        pb.clearContents();
+        assert!(
+            matches!(pasteboard_command(&pb),SessionCommand::LocalClipboard(s) if s.is_empty())
+        );
+        unsafe {
+            assert!(pb.setString_forType(&NSString::from_str("Hallo 🌍"), NSPasteboardTypeString));
+        }
+        assert!(
+            matches!(pasteboard_command(&pb),SessionCommand::LocalClipboard(s) if s=="Hallo 🌍")
+        );
+        assert!(pb.setString_forType(
+            &NSString::from_str("file:///tmp/example%20file"),
+            &NSString::from_str("public.file-url")
+        ));
+        assert!(
+            matches!(pasteboard_command(&pb),SessionCommand::LocalClipboardFiles(paths) if paths==[std::path::PathBuf::from("/tmp/example file")])
+        );
+        pb.clearContents();
+        unsafe {
+            assert!(pb.setData_forType(
+                Some(&NSData::with_bytes(b"image")),
+                objc2_app_kit::NSPasteboardTypePNG
+            ));
+        }
+        assert!(
+            matches!(pasteboard_command(&pb),SessionCommand::LocalClipboard(s) if s.is_empty())
+        );
+        pb.clearContents();
+    }
 
     #[test]
     fn existing_clipboard_content_is_pending_for_a_new_session() {

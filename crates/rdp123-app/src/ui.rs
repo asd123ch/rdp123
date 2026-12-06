@@ -8,7 +8,7 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSControlStateValueOff, NSControlStateValueOn, NSCursor, NSImage,
-    NSSecureTextField,
+    NSPasteboard, NSPasteboardTypeString, NSSecureTextField, NSTextField, NSTextView, NSView,
 };
 use objc2_core_foundation::{
     CFDictionary, CFNumber, CFRetained, CFString, CGFloat, CGPoint, CGRect, CGSize,
@@ -367,6 +367,86 @@ pub fn prompt_password(
         Some((field.stringValue().to_string(), save))
     } else {
         None
+    }
+}
+
+pub fn quick_connect(mtm: MainThreadMarker) -> Option<(rdp123_core::Connection, String)> {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("Quick Connect"));
+    alert.setInformativeText(&NSString::from_str("Connect once with an RDP password. To keep the profile, choose Save Quick Connection from the menu while the window is open."));
+    alert.addButtonWithTitle(&NSString::from_str("Connect"));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    let view = NSView::initWithFrame(NSView::alloc(mtm), rect(320., 90.));
+    let row = |y| CGRect::new(CGPoint::new(0., y), CGSize::new(320., 24.));
+    let host = NSTextField::initWithFrame(NSTextField::alloc(mtm), row(66.));
+    let user = NSTextField::initWithFrame(NSTextField::alloc(mtm), row(33.));
+    let pass = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), row(0.));
+    host.setPlaceholderString(Some(&NSString::from_str(
+        "Host or IP address, optionally :port",
+    )));
+    user.setPlaceholderString(Some(&NSString::from_str("Username or DOMAIN\\user")));
+    pass.setPlaceholderString(Some(&NSString::from_str("Password")));
+    view.addSubview(&host);
+    view.addSubview(&user);
+    view.addSubview(&pass);
+    alert.setAccessoryView(Some(&view));
+    alert.window().setInitialFirstResponder(Some(&host));
+    while alert.runModal() == FIRST_BUTTON {
+        let mut c = match rdp123_core::rdp_file::new_rdp(
+            &host.stringValue().to_string(),
+            &user.stringValue().to_string(),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                show_error(mtm, "Invalid address", &e.to_string());
+                continue;
+            }
+        };
+        if let Some((domain, name)) = c.username.split_once('\\') {
+            c.domain = Some(domain.into());
+            c.username = name.into();
+        }
+        if let Err(e) = c.rdp.authentication.validate_username(&c.username) {
+            show_error(mtm, "Invalid username", &e.to_string());
+            continue;
+        }
+        return Some((c, pass.stringValue().to_string()));
+    }
+    None
+}
+
+pub fn show_details(mtm: MainThreadMarker, alert: &NSAlert, display: &str) {
+    let scroll = NSTextView::scrollableTextView(mtm);
+    scroll.setFrame(rect(440., 210.));
+    if let Some(text) = scroll
+        .documentView()
+        .and_then(|v| v.downcast::<NSTextView>().ok())
+    {
+        text.setEditable(false);
+        text.setString(&NSString::from_str(display));
+    }
+    alert.setAccessoryView(Some(&scroll));
+}
+
+pub fn recent_errors(mtm: MainThreadMarker, display: &str, details: &str) -> bool {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("Recent Connection Errors"));
+    alert.setInformativeText(&NSString::from_str("Only the last 10 errors since launch are kept. Copied details omit connection names and addresses."));
+    show_details(mtm, &alert, display);
+    for title in ["Close", "Copy Details", "Clear"] {
+        alert.addButtonWithTitle(&NSString::from_str(title));
+    }
+    match alert.runModal() - FIRST_BUTTON {
+        1 => {
+            let pb = NSPasteboard::generalPasteboard();
+            pb.clearContents();
+            unsafe {
+                pb.setString_forType(&NSString::from_str(details), NSPasteboardTypeString);
+            }
+            false
+        }
+        2 => true,
+        _ => false,
     }
 }
 

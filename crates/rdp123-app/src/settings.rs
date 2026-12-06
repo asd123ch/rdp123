@@ -20,14 +20,15 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSBox, NSBoxType,
-    NSButton, NSCellImagePosition, NSColor, NSControlStateValueOff, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSFont, NSImage, NSImageView, NSPasteboard,
-    NSPasteboardTypeString, NSPopUpButton, NSScrollView, NSSecureTextField,
-    NSSegmentSwitchTracking, NSSegmentedControl, NSTableColumn, NSTableView, NSTableViewDataSource,
-    NSTableViewDelegate, NSTextAlignment, NSTextField, NSTextFieldDelegate,
-    NSUserInterfaceItemIdentification, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
-    NSWorkspace,
+    NSAlert, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSBox,
+    NSBoxType, NSButton, NSCellImagePosition, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo, NSFont,
+    NSImage, NSImageView, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardItem,
+    NSPasteboardTypeString, NSPasteboardWriting, NSPopUpButton, NSScrollView, NSSearchField,
+    NSSecureTextField, NSSegmentSwitchTracking, NSSegmentedControl, NSTableColumn, NSTableView,
+    NSTableViewDataSource, NSTableViewDelegate, NSTableViewDropOperation, NSTextAlignment,
+    NSTextField, NSTextFieldDelegate, NSUserInterfaceItemIdentification, NSView, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -147,10 +148,40 @@ type Secure = RefCell<Option<Retained<NSSecureTextField>>>;
 type Popup = RefCell<Option<Retained<NSPopUpButton>>>;
 type Check = RefCell<Option<Retained<NSButton>>>;
 
+fn drag_type() -> &'static NSString {
+    objc2_foundation::ns_string!("ch.asd123.rdp123.profile-id")
+}
+
+fn move_profile(doc: &mut Document, id: &str, before: usize) -> Option<usize> {
+    if before > doc.connections.len() {
+        return None;
+    }
+    let from = doc.connections.iter().position(|c| c.id == id)?;
+    let to = before - usize::from(from < before);
+    let c = doc.connections.remove(from);
+    doc.connections.insert(to, c);
+    Some(to)
+}
+
+fn filtered_rows(doc: &Document, query: &str) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    doc.connections
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            q.is_empty() || c.name.to_lowercase().contains(&q) || c.host.to_lowercase().contains(&q)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 #[derive(Default)]
 pub struct SettingsIvars {
     store: RefCell<Option<ProfileStore>>,
     document: RefCell<Document>,
+    search: RefCell<Option<Retained<NSSearchField>>>,
+    visible: RefCell<Vec<usize>>,
+    draft: RefCell<Option<Connection>>,
     selected: Cell<isize>,
     loading: Cell<bool>,
     /// Guards a programmatic table re-selection from recursing into the handler.
@@ -243,7 +274,7 @@ define_class!(
     unsafe impl NSTableViewDataSource for SettingsController {
         #[unsafe(method(numberOfRowsInTableView:))]
         fn number_of_rows(&self, _t: &NSTableView) -> NSInteger {
-            self.ivars().document.borrow().connections.len() as NSInteger
+            self.ivars().visible.borrow().len() as NSInteger
         }
 
         #[unsafe(method_id(tableView:objectValueForTableColumn:row:))]
@@ -253,7 +284,8 @@ define_class!(
             _c: &NSTableColumn,
             row: NSInteger,
         ) -> Option<Retained<AnyObject>> {
-            self.ivars().document.borrow().connections.get(row as usize).map(|c| {
+            let index = self.ivars().visible.borrow().get(row as usize).copied();
+            index.and_then(|i| self.connection(i)).map(|c| {
                 let label = match c.kind {
                     ConnectionKind::Rdp => c.name.clone(),
                     ConnectionKind::Ssh => format!("{} (SSH)", c.name),
@@ -262,6 +294,47 @@ define_class!(
                 let any: &AnyObject = &s;
                 any.retain()
             })
+        }
+
+        #[unsafe(method_id(tableView:pasteboardWriterForRow:))]
+        fn drag_row(
+            &self,
+            _table: &NSTableView,
+            row: NSInteger,
+        ) -> Option<Retained<ProtocolObject<dyn NSPasteboardWriting>>> {
+            self.pasteboard_writer(row)
+        }
+
+        #[unsafe(method(tableView:validateDrop:proposedRow:proposedDropOperation:))]
+        fn validate_drop(
+            &self,
+            table: &NSTableView,
+            info: &ProtocolObject<dyn NSDraggingInfo>,
+            row: NSInteger,
+            op: NSTableViewDropOperation,
+        ) -> NSDragOperation {
+            if self.can_move()
+                && op == NSTableViewDropOperation::Above
+                && (0..=self.ivars().visible.borrow().len() as isize).contains(&row)
+                && info
+                    .draggingSource()
+                    .is_some_and(|source| std::ptr::eq(&*source, table as &AnyObject))
+            {
+                NSDragOperation::Move
+            } else {
+                NSDragOperation::empty()
+            }
+        }
+
+        #[unsafe(method(tableView:acceptDrop:row:dropOperation:))]
+        fn accept_drop(
+            &self,
+            table: &NSTableView,
+            info: &ProtocolObject<dyn NSDraggingInfo>,
+            row: NSInteger,
+            op: NSTableViewDropOperation,
+        ) -> bool {
+            self.perform_drop(table, info, row, op)
         }
     }
 
@@ -303,6 +376,20 @@ define_class!(
     }
 
     impl SettingsController {
+        #[unsafe(method(filterConnections:))]
+        fn filter_connections(&self, _s: Option<&AnyObject>) {
+            if self.ivars().dirty.get() {
+                return;
+            }
+            self.reload_table();
+            self.select_visible(self.ivars().selected.get());
+        }
+
+        #[unsafe(method(importConnection:))]
+        fn import_connection(&self, _s: Option<&AnyObject>) {
+            self.choose_rdp_file();
+        }
+
         #[unsafe(method(addConnection:))]
         fn add(&self, _s: Option<&AnyObject>) {
             if !self.confirm_discard_ok() {
@@ -318,7 +405,7 @@ define_class!(
             }
             *self.ivars().document.borrow_mut() = document;
             self.ivars().selected.set(-1);
-            self.reload_table();
+            self.clear_search();
             self.select_row(new_index);
             // Put the cursor straight into the name so typing replaces the stub.
             if let (Some(w), Some(name)) = (
@@ -368,7 +455,7 @@ define_class!(
             }
             *self.ivars().document.borrow_mut() = document;
             self.ivars().selected.set(-1);
-            self.reload_table();
+            self.clear_search();
             self.select_row(index as isize);
             if let (Some(window), Some(name)) = (
                 self.ivars().window.borrow().as_ref(),
@@ -416,7 +503,7 @@ define_class!(
             }
             self.ivars().selected.set(-1);
             self.ivars().dirty.set(false);
-            self.reload_table();
+            self.clear_search();
             let len = self.ivars().document.borrow().connections.len() as isize;
             self.select_row(if len == 0 { -1 } else { row.min(len - 1) });
         }
@@ -427,13 +514,13 @@ define_class!(
                 self.ivars().dirty.set(false);
                 self.update_dirty_ui();
                 self.reload_table();
+                self.select_visible(self.ivars().selected.get());
             }
         }
 
         #[unsafe(method(revertConnection:))]
         fn revert(&self, _s: Option<&AnyObject>) {
-            let row = self.ivars().selected.get();
-            self.populate(row);
+            self.discard_edits();
         }
 
         #[unsafe(method(markDirty:))]
@@ -562,7 +649,7 @@ impl SettingsController {
         if let Some(seg) = self.ivars().segmented.borrow().as_ref() {
             seg.setSelectedSegment(0);
         }
-        self.reload_table();
+        self.clear_search();
         let first = if self.ivars().document.borrow().connections.is_empty() {
             -1
         } else {
@@ -854,19 +941,41 @@ impl SettingsController {
     }
 
     fn build_connection_pane(&self, mtm: MainThreadMarker, parent: &NSView) {
-        // ---- connection list ----
+        let search =
+            NSSearchField::initWithFrame(NSSearchField::alloc(mtm), rect(16., CH - 34., 190., 24.));
+        search.setPlaceholderString(Some(objc2_foundation::ns_string!("Name or host")));
+        search.setSendsSearchStringImmediately(true);
+        unsafe {
+            search.setTarget(Some(self.any()));
+            search.setAction(Some(sel!(filterConnections:)));
+        }
+        parent.addSubview(&search);
+        *self.ivars().search.borrow_mut() = Some(search);
+        self.button_ret(
+            mtm,
+            parent,
+            rect(16., 50., 190., 26.),
+            "Import .rdp…",
+            sel!(importConnection:),
+        );
         let scroll = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
-            rect(16.0, 56.0, 190.0, CH - 64.0),
+            rect(16.0, 84.0, 190.0, CH - 126.0),
         );
         scroll.setHasVerticalScroller(true);
         scroll.setBorderType(NSBorderType::BezelBorder);
         let table =
-            NSTableView::initWithFrame(NSTableView::alloc(mtm), rect(0.0, 0.0, 188.0, CH - 66.0));
+            NSTableView::initWithFrame(NSTableView::alloc(mtm), rect(0.0, 0.0, 188.0, CH - 128.0));
         let column = NSTableColumn::initWithIdentifier(
             NSTableColumn::alloc(mtm),
             &NSString::from_str("name"),
         );
+        table.registerForDraggedTypes(&NSArray::from_slice(&[drag_type()]));
+        table.setDraggingSourceOperationMask_forLocal(NSDragOperation::Move, true);
+        table.setDraggingSourceOperationMask_forLocal(NSDragOperation::empty(), false);
+        table.setToolTip(Some(objc2_foundation::ns_string!(
+            "Clear the search and save or revert edits to drag connections into order."
+        )));
         column.setWidth(184.0);
         column.setEditable(false);
         unsafe {
@@ -1632,69 +1741,243 @@ impl SettingsController {
         }
     }
 
-    fn reload_table(&self) {
-        if let Some(t) = self.ivars().table.borrow().as_ref() {
-            t.reloadData();
+    fn connection(&self, index: usize) -> Option<Connection> {
+        let doc = self.ivars().document.borrow();
+        if index == doc.connections.len() {
+            self.ivars().draft.borrow().clone()
+        } else {
+            doc.connections.get(index).cloned()
         }
+    }
+
+    fn choose_rdp_file(&self) {
+        let panel = NSOpenPanel::openPanel(self.mtm());
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(Some(&NSArray::from_slice(&[objc2_foundation::ns_string!(
+            "rdp"
+        )])));
+        if panel.runModal() != NSModalResponseOK {
+            return;
+        }
+        let Some(path) = panel.URL().and_then(|url| url.to_file_path()) else {
+            return;
+        };
+        if !path.is_file() {
+            return;
+        }
+        let Ok(file) = std::fs::File::open(path) else {
+            ui::show_error(
+                self.mtm(),
+                "Cannot read RDP file",
+                "Check file permissions.",
+            );
+            return;
+        };
+        let result = rdp123_core::rdp_file::import(file);
+        let imported = match result {
+            Ok(i) => i,
+            Err(err) => {
+                ui::show_error(self.mtm(), "Cannot import RDP file", &err.to_string());
+                return;
+            }
+        };
+        let mut message = String::from(
+            "Verify the host and clipboard settings before saving. Passwords are never imported. File signatures are not verified.",
+        );
+        if imported.connection.rdp.gateway.is_some() {
+            message.push_str(
+                "\n\nVerify the RD Gateway and enter its username in the gateway section.",
+            );
+        }
+        if !imported.ignored.is_empty() {
+            message.push_str("\n\nSettings not imported:");
+        }
+        let alert = NSAlert::new(self.mtm());
+        alert.setMessageText(objc2_foundation::ns_string!("Review imported connection"));
+        alert.setInformativeText(&NSString::from_str(&message));
+        if !imported.ignored.is_empty() {
+            ui::show_details(self.mtm(), &alert, &imported.ignored.join("\n"));
+        }
+        alert.addButtonWithTitle(objc2_foundation::ns_string!("Review"));
+        alert.addButtonWithTitle(objc2_foundation::ns_string!("Cancel"));
+        if alert.runModal() == 1000 {
+            self.review(imported.connection);
+        }
+    }
+
+    pub fn review(&self, connection: Connection) {
+        if self
+            .ivars()
+            .draft
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| d.id == connection.id)
+        {
+            return;
+        }
+        if !self
+            .ivars()
+            .window
+            .borrow()
+            .as_ref()
+            .is_some_and(|w| w.isVisible())
+            || !self.confirm_discard_ok()
+        {
+            return;
+        }
+        let iv = self.ivars();
+        if let Some(seg) = iv.segmented.borrow().as_ref() {
+            seg.setSelectedSegment(0);
+        }
+        *iv.draft.borrow_mut() = Some(connection);
+        self.clear_search();
+        self.select_row(iv.document.borrow().connections.len() as isize);
+        self.mark_dirty();
+    }
+
+    fn perform_drop(
+        &self,
+        table: &NSTableView,
+        info: &ProtocolObject<dyn NSDraggingInfo>,
+        row: NSInteger,
+        op: NSTableViewDropOperation,
+    ) -> bool {
+        if self
+            .tableView_validateDrop_proposedRow_proposedDropOperation(table, info, row, op)
+            .is_empty()
+        {
+            return false;
+        }
+        let Some(id) = info.draggingPasteboard().stringForType(drag_type()) else {
+            return false;
+        };
+        let mut doc = self.ivars().document.borrow().clone();
+        let Some(index) = move_profile(&mut doc, &id.to_string(), row as usize) else {
+            return false;
+        };
+        if !self.save_document(&mut doc) {
+            return false;
+        }
+        *self.ivars().document.borrow_mut() = doc;
+        self.reload_table();
+        self.select_row(index as isize);
+        true
+    }
+
+    fn pasteboard_writer(
+        &self,
+        row: NSInteger,
+    ) -> Option<Retained<ProtocolObject<dyn NSPasteboardWriting>>> {
+        if !self.can_move() {
+            return None;
+        }
+        let item = NSPasteboardItem::new();
+        let doc = self.ivars().document.borrow();
+        let id = &doc.connections.get(row as usize)?.id;
+        item.setString_forType(&NSString::from_str(id), drag_type());
+        Some(ProtocolObject::from_retained(item))
+    }
+
+    fn can_move(&self) -> bool {
+        !self.ivars().dirty.get()
+            && self
+                .ivars()
+                .search
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.stringValue().is_empty())
+    }
+
+    fn clear_search(&self) {
+        if let Some(search) = self.ivars().search.borrow().as_ref() {
+            search.setStringValue(objc2_foundation::ns_string!(""));
+        }
+        self.reload_table();
+    }
+
+    fn reload_table(&self) {
+        let iv = self.ivars();
+        let query = iv
+            .search
+            .borrow()
+            .as_ref()
+            .map(|s| s.stringValue().to_string())
+            .unwrap_or_default();
+        let mut rows = filtered_rows(&iv.document.borrow(), &query);
+        if iv.draft.borrow().is_some() {
+            rows.push(iv.document.borrow().connections.len());
+        }
+        *iv.visible.borrow_mut() = rows;
+        if let Some(t) = iv.table.borrow().as_ref() {
+            iv.updating.set(true);
+            t.reloadData();
+            iv.updating.set(false);
+        }
+    }
+
+    fn discard_edits(&self) {
+        if self.ivars().draft.take().is_some() {
+            self.reload_table();
+            self.select_visible(-1);
+        } else {
+            self.populate(self.ivars().selected.get());
+        }
+    }
+
+    fn select_visible(&self, preferred: isize) {
+        let rows = self.ivars().visible.borrow();
+        let row = if rows.contains(&(preferred as usize)) {
+            preferred
+        } else {
+            rows.first().map_or(-1, |i| *i as isize)
+        };
+        drop(rows);
+        self.select_row(row);
     }
 
     fn select_row(&self, row: isize) {
-        let len = self.ivars().document.borrow().connections.len() as isize;
-        if row >= 0 && row < len {
-            if let Some(t) = self.ivars().table.borrow().as_ref() {
-                self.ivars().updating.set(true);
-                let set = NSIndexSet::indexSetWithIndex(row as usize);
-                t.selectRowIndexes_byExtendingSelection(&set, false);
-                self.ivars().updating.set(false);
+        let pos = self
+            .ivars()
+            .visible
+            .borrow()
+            .iter()
+            .position(|i| *i == row as usize);
+        if let Some(table) = self.ivars().table.borrow().as_ref() {
+            self.ivars().updating.set(true);
+            if let Some(index) = pos {
+                table.selectRowIndexes_byExtendingSelection(
+                    &NSIndexSet::indexSetWithIndex(index),
+                    false,
+                );
+                table.scrollRowToVisible(index as isize);
+            } else {
+                unsafe { table.deselectAll(None) };
             }
-            self.populate(row);
-        } else {
-            if let Some(t) = self.ivars().table.borrow().as_ref() {
-                unsafe { t.deselectAll(None) };
-            }
-            self.populate(-1);
+            self.ivars().updating.set(false);
         }
+        self.populate(if pos.is_some() { row } else { -1 });
     }
 
     fn handle_selection_change(&self) {
-        if self.ivars().updating.get() {
+        let iv = self.ivars();
+        if iv.updating.get() {
             return;
         }
-        let target = self
-            .ivars()
-            .table
+        let pos = iv.table.borrow().as_ref().map_or(-1, |t| t.selectedRow());
+        let target = iv
+            .visible
             .borrow()
-            .as_ref()
-            .map(|t| t.selectedRow())
-            .unwrap_or(-1);
-        let prev = self.ivars().selected.get();
+            .get(pos as usize)
+            .map_or(-1, |i| *i as isize);
+        let prev = iv.selected.get();
         if target == prev {
             return;
         }
-        if self.ivars().dirty.get() && prev >= 0 {
-            let name = self
-                .ivars()
-                .document
-                .borrow()
-                .connections
-                .get(prev as usize)
-                .map(|c| c.name.clone())
-                .unwrap_or_default();
-            match ui::confirm_unsaved(self.mtm(), &name) {
-                UnsavedChoice::Save => {
-                    if !self.commit_connection() {
-                        self.restore_selection(prev);
-                        return;
-                    }
-                }
-                UnsavedChoice::Discard => {}
-                UnsavedChoice::Cancel => {
-                    self.restore_selection(prev);
-                    return;
-                }
-            }
+        if !self.confirm_discard_ok() {
+            self.restore_selection(prev);
+            return;
         }
-        self.populate(target);
+        self.select_row(target);
     }
 
     /// Returns true if it is OK to proceed (discard/save handled), false to abort.
@@ -1703,11 +1986,7 @@ impl SettingsController {
             return true;
         }
         let name = self
-            .ivars()
-            .document
-            .borrow()
-            .connections
-            .get(self.ivars().selected.get() as usize)
+            .connection(self.ivars().selected.get() as usize)
             .map(|c| c.name.clone())
             .unwrap_or_default();
         match ui::confirm_unsaved(self.mtm(), &name) {
@@ -1715,14 +1994,14 @@ impl SettingsController {
                 if self.commit_connection() {
                     self.ivars().dirty.set(false);
                     self.update_dirty_ui();
+                    self.reload_table();
                     true
                 } else {
                     false
                 }
             }
             UnsavedChoice::Discard => {
-                self.ivars().dirty.set(false);
-                self.update_dirty_ui();
+                self.discard_edits();
                 true
             }
             UnsavedChoice::Cancel => false,
@@ -1741,6 +2020,9 @@ impl SettingsController {
 
     fn update_dirty_ui(&self) {
         let dirty = self.ivars().dirty.get();
+        if let Some(s) = self.ivars().search.borrow().as_ref() {
+            s.setEnabled(!dirty);
+        }
         if let Some(b) = self.ivars().save_button.borrow().as_ref() {
             b.setEnabled(dirty);
         }
@@ -1781,10 +2063,10 @@ impl SettingsController {
             e.setHidden(has_selection);
         }
         if let Some(b) = self.ivars().remove_button.borrow().as_ref() {
-            b.setEnabled(has_selection);
+            b.setEnabled(has_selection && self.ivars().draft.borrow().is_none());
         }
         if let Some(b) = self.ivars().duplicate_button.borrow().as_ref() {
-            b.setEnabled(has_selection);
+            b.setEnabled(has_selection && self.ivars().draft.borrow().is_none());
         }
         let entra = self.popup_index(&self.ivars().authentication) == 1;
         self.layout_gateway(has_selection && !is_ssh, entra);
@@ -1977,7 +2259,7 @@ impl SettingsController {
         self.set_check(&iv.launch_at_login, crate::login_item::is_enabled());
 
         let conn = if row >= 0 {
-            iv.document.borrow().connections.get(row as usize).cloned()
+            self.connection(row as usize)
         } else {
             None
         };
@@ -2118,6 +2400,10 @@ impl SettingsController {
         let password = self.read_secure(&iv.password);
 
         let mut document = iv.document.borrow().clone();
+        let new_profile = iv.draft.borrow().is_some();
+        if let Some(draft) = iv.draft.borrow().as_ref() {
+            document.connections.push(draft.clone());
+        }
         let Some(connection) = document.connections.get_mut(row as usize) else {
             ui::show_error(
                 self.mtm(),
@@ -2218,6 +2504,8 @@ impl SettingsController {
             }
         }
         *iv.document.borrow_mut() = document;
+        iv.draft.take();
+        self.update_visibility();
         if let Some(account) = gateway_account {
             let password = self.read_secure(&iv.gateway_password);
             if !password.is_empty() {
@@ -2232,9 +2520,9 @@ impl SettingsController {
             }
         }
         self.set_secure(&iv.gateway_password, "");
-        let password_result = if !remember_password {
+        let password_result = if !remember_password && !new_profile {
             secrets::delete_password(&connection_id)
-        } else if !password.is_empty() {
+        } else if remember_password && !password.is_empty() {
             secrets::store_password(&connection_id, &password)
         } else {
             Ok(())
@@ -2285,7 +2573,14 @@ impl SettingsController {
         }
         if let Some(table) = self.ivars().table.borrow().as_ref() {
             self.ivars().updating.set(true);
-            let set = NSIndexSet::indexSetWithIndex(row as usize);
+            let index = self
+                .ivars()
+                .visible
+                .borrow()
+                .iter()
+                .position(|i| *i == row as usize)
+                .unwrap_or_default();
+            let set = NSIndexSet::indexSetWithIndex(index);
             table.selectRowIndexes_byExtendingSelection(&set, false);
             self.ivars().updating.set(false);
         }
@@ -2303,7 +2598,29 @@ where
 }
 
 #[cfg(test)]
-mod about_tests {
+mod tests {
+    #[test]
+    fn filtering_and_reordering_preserve_profile_identity() {
+        use super::*;
+        let mut doc = Document::default();
+        for host in ["one", "server.example", "192.0.2.1"] {
+            let mut c = Connection::new("Office", ConnectionKind::Rdp);
+            c.host = host.into();
+            doc.connections.push(c);
+        }
+        assert_eq!(filtered_rows(&doc, "OFFICE"), [0, 1, 2]);
+        assert_eq!(filtered_rows(&doc, " Example "), [1]);
+        assert_eq!(filtered_rows(&doc, ".0.2."), [2]);
+        assert!(filtered_rows(&doc, "missing").is_empty());
+        let id = doc.connections[1].id.clone();
+        assert_eq!(move_profile(&mut doc, &id, 3), Some(2));
+        assert_eq!(doc.connections[2].host, "server.example");
+        assert_eq!(move_profile(&mut doc, &id, 0), Some(0));
+        assert_eq!(move_profile(&mut doc, &id, 1), Some(0));
+        assert_eq!(move_profile(&mut doc, &id, 4), None);
+        assert_eq!(move_profile(&mut doc, "missing", 2), None);
+        assert_eq!(doc.connections[0].id, id);
+    }
     use super::about_libraries;
 
     #[test]

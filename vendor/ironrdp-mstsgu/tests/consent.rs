@@ -1162,8 +1162,9 @@ fn streaming_response(
 }
 
 #[tokio::test]
-async fn websocket_upgrade_keeps_buffered_data_and_answers_ping() {
-    use futures_util::StreamExt as _;
+async fn websocket_upgrade_keeps_buffered_data_and_handles_control_and_binary_frames() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use futures_util::{SinkExt as _, StreamExt as _};
     use tokio_tungstenite::tungstenite::{handshake::derive_accept_key, protocol::Role, Message};
     use tokio_tungstenite::WebSocketStream;
 
@@ -1186,6 +1187,7 @@ async fn websocket_upgrade_keeps_buffered_data_and_answers_ping() {
                     .then_some(value)
             })
             .expect("WS key");
+        assert_eq!(STANDARD.decode(key).expect("valid WebSocket key").len(), 16);
         let accept = derive_accept_key(key.as_bytes());
         let mut reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").into_bytes();
         // A single network write may carry both the HTTP upgrade and WebSocket frames.
@@ -1198,6 +1200,13 @@ async fn websocket_upgrade_keeps_buffered_data_and_answers_ping() {
             websocket.next().await.expect("Pong").expect("valid Pong"),
             Message::Pong(Bytes::from_static(b"h"))
         );
+        let frame = websocket.next().await.expect("data").expect("valid frame");
+        assert!(frame.is_binary());
+        websocket.send(frame).await.expect("echo");
+        assert_eq!(
+            websocket.next().await.expect("close").expect("valid close"),
+            Message::Close(None)
+        );
     });
     tokio::time::timeout(core::time::Duration::from_secs(3), async {
         let mut transport = GatewayTransport::connect(out, unused_in)
@@ -1207,6 +1216,14 @@ async fn websocket_upgrade_keeps_buffered_data_and_answers_ping() {
             transport.read_packet().await.expect("read").as_deref(),
             Some(b"RDP".as_slice())
         );
+        // Cross the 16-bit WebSocket length boundary and the duplex buffer size.
+        let payload = vec![0x5a; 65_537];
+        transport.send_packet(&payload).await.expect("send");
+        assert_eq!(
+            transport.read_packet().await.expect("echo").as_deref(),
+            Some(payload.as_slice())
+        );
+        transport.close().await.expect("close");
         server.await.expect("server");
     })
     .await

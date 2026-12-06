@@ -1,0 +1,249 @@
+use crate::{
+    profile::parse_gateway_endpoint, AudioMode, AuthenticationMode, ClipboardMode, ColorQuality,
+    Connection, ConnectionKind, GatewaySettings, PasswordPolicy, ResolutionMode,
+};
+use anyhow::{bail, ensure, Context, Result};
+use std::{collections::BTreeMap, io::Read, net::Ipv6Addr};
+
+pub fn new_rdp(address: &str, username: &str) -> Result<Connection> {
+    let address = address.trim();
+    let (host, port) = if address.parse::<Ipv6Addr>().is_ok() {
+        (address, 3389)
+    } else {
+        crate::profile::parse_endpoint(address, 3389).map_err(|_| {
+            anyhow::anyhow!(
+                "Enter a hostname or IP address, optionally with a port. Use [IPv6]:port for IPv6."
+            )
+        })?
+    };
+    let mut c = Connection::new(host, ConnectionKind::Rdp);
+    c.host = host.into();
+    c.port = port;
+    c.username = username.trim().into();
+    c.rdp.password_policy = PasswordPolicy::AlwaysAsk;
+    c.validate()?;
+    Ok(c)
+}
+
+pub struct Import {
+    pub connection: Connection,
+    pub ignored: Vec<String>,
+}
+
+pub fn import(reader: impl Read) -> Result<Import> {
+    const MAX: u64 = 1024 * 1024;
+    let mut bytes = Vec::new();
+    reader.take(MAX + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX, "RDP files must be at most 1 MB.");
+    let text = if let Some(data) = bytes.strip_prefix(&[255, 254]) {
+        let (pairs, remainder) = data.as_chunks::<2>();
+        ensure!(remainder.is_empty(), "Incomplete UTF-16 file.");
+        String::from_utf16(
+            &pairs
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect::<Vec<_>>(),
+        )?
+    } else {
+        String::from_utf8(bytes)?
+    };
+    let mut fields = BTreeMap::new();
+    for line in text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        let (key, rest) = line.split_once(':').context("Invalid RDP line.")?;
+        let key = key.trim().to_ascii_lowercase();
+        ensure!(
+            !key.is_empty()
+                && key.len() <= 96
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" _.-".contains(&b)),
+            "Invalid RDP property name."
+        );
+        let (kind, value) = rest.split_once(':').context("Invalid RDP property.")?;
+        ensure!(
+            !value.chars().any(char::is_control)
+                && fields.insert(key, (kind, value.trim())).is_none(),
+            "Duplicate or malformed RDP property."
+        );
+    }
+    let mut get = |key: &str, ty: &str| -> Result<Option<&str>> {
+        match fields.remove(key) {
+            Some((t, v)) if t.eq_ignore_ascii_case(ty) => Ok(Some(v)),
+            None => Ok(None),
+            _ => bail!("Invalid type for {key}."),
+        }
+    };
+    let address = get("full address", "s")?.context("Missing full address.")?;
+    let mut c = new_rdp(address, get("username", "s")?.unwrap_or(""))?;
+    c.domain = get("domain", "s")?
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if let Some(p) = get("server port", "i")? {
+        let port = p.parse::<u16>().context("Invalid server port.")?;
+        ensure!(
+            address == c.host || address.ends_with(']') || c.port == port,
+            "Conflicting server ports."
+        );
+        c.port = port;
+    }
+    let opts = &mut c.rdp;
+    opts.authentication = match get("enablerdsaadauth", "i")? {
+        Some("1") => AuthenticationMode::EntraWeb,
+        None | Some("0") => AuthenticationMode::Password,
+        _ => bail!("Invalid Entra authentication setting."),
+    };
+    opts.clipboard = match get("redirectclipboard", "i")? {
+        Some("1") => ClipboardMode::Bidirectional,
+        None | Some("0") => ClipboardMode::Disabled,
+        _ => bail!("Invalid clipboard setting."),
+    };
+    opts.audio = match get("audiomode", "i")? {
+        Some("0") => AudioMode::ThisComputer,
+        Some("1") => AudioMode::RemoteComputer,
+        None | Some("2") => AudioMode::Never,
+        _ => bail!("Invalid audio setting."),
+    };
+    opts.fullscreen = match get("screen mode id", "i")? {
+        Some("2") => true,
+        None | Some("1") => false,
+        _ => bail!("Invalid screen mode."),
+    };
+    let mut ignored = Vec::new();
+    match get("session bpp", "i")? {
+        Some("16") => opts.color_quality = ColorQuality::Medium16,
+        Some("32") | None => {}
+        _ => ignored.push("session bpp".into()),
+    }
+    match (get("desktopwidth", "i")?, get("desktopheight", "i")?) {
+        (Some(w), Some(h)) => {
+            opts.resolution = Some((w.parse()?, h.parse()?));
+            opts.resolution_mode = ResolutionMode::Fixed;
+        }
+        (None, None) => {}
+        _ => bail!("Specify both desktop width and height."),
+    }
+    let server = get("gatewayhostname", "s")?.unwrap_or("");
+    let method = get("gatewayusagemethod", "i")?;
+    c.validate()?;
+    match (method, server) {
+        (None | Some("0" | "4"), "") => {}
+        (Some("1"), s) if !s.is_empty() => {
+            parse_gateway_endpoint(s)?;
+            // A file cannot authorise forwarding the PC password to another server.
+            c.rdp.gateway = Some(GatewaySettings {
+                server: s.into(),
+                use_pc_credentials: false,
+                username: String::new(),
+                password_policy: PasswordPolicy::AlwaysAsk,
+            });
+        }
+        _ => bail!("Cannot safely import this RD Gateway policy. Set up the gateway manually."),
+    }
+    if let Some((kind, value)) = fields.get("gatewaybrokeringtype") {
+        ensure!(
+            *kind == "i" && *value == "0",
+            "RD Gateway brokering is not supported."
+        );
+    }
+    for key in fields.keys() {
+        if key.starts_with("gateway")
+            && !matches!(
+                key.as_str(),
+                "gatewaycredentialssource" | "gatewayprofileusagemethod" | "gatewaybrokeringtype"
+            )
+        {
+            bail!("Unsupported RD Gateway settings. Configure this connection manually.");
+        }
+        ignored.push(key.clone());
+    }
+    Ok(Import {
+        connection: c,
+        ignored,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn windows_unicode_profile() {
+        let input="\u{feff}full address:s:pc.example:3390\r\nusername:s:René\r\ndomain:s:ORG\r\ndesktopwidth:i:1920\r\ndesktopheight:i:1080\r\nscreen mode id:i:2\r\nredirectclipboard:i:1\r\naudiomode:i:0\r\ngatewayusagemethod:i:1\r\ngatewayhostname:s:gw.example:444\r\nenablerdsaadauth:i:1";
+        let utf16: Vec<_> = input.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for bytes in [utf16.as_slice(), input.as_bytes()] {
+            let c = import(bytes).unwrap().connection;
+            assert_eq!(
+                (&*c.host, c.port, &*c.username, c.domain.as_deref()),
+                ("pc.example", 3390, "René", Some("ORG"))
+            );
+            assert_eq!(c.rdp.resolution, Some((1920, 1080)));
+            assert!(c.rdp.fullscreen);
+            assert_eq!(c.rdp.clipboard, ClipboardMode::Bidirectional);
+            assert_eq!(c.rdp.audio, AudioMode::ThisComputer);
+            assert_eq!(c.rdp.authentication, AuthenticationMode::EntraWeb);
+            let gw = c.rdp.gateway.unwrap();
+            assert_eq!(gw.server, "gw.example:444");
+            assert!(!gw.use_pc_credentials && gw.username.is_empty());
+        }
+    }
+    #[test]
+    fn rejects_ambiguous_or_invalid_files() {
+        for line in [
+            "gatewaybrokeringtype:i:1",
+            "gatewayusagemethod:i:1",
+            "gatewayusagemethod:i:2\ngatewayhostname:s:gw",
+            "gatewayhostname:s:gw",
+            "gatewayusagemethod:i:3",
+            "gatewayunknown:i:1",
+            "FULL ADDRESS:s:evil",
+            "server port:i:0",
+            "username:b:secret",
+            "desktopwidth:i:65535\ndesktopheight:i:20",
+            "bad",
+            "username:s:bad\0value",
+        ] {
+            assert!(
+                import(format!("full address:s:pc\n{line}").as_bytes()).is_err(),
+                "{line}"
+            );
+        }
+        assert!(import(&[255, 254, 0][..]).is_err());
+        assert!(import(std::io::repeat(0)).is_err());
+    }
+    #[test]
+    fn only_imports_allowed_fields() {
+        let i=import(&b"full address:s:pc\ngatewayusagemethod:i:4\npassword 51:b:secret\nalternate shell:s:cmd.exe\ndrivestoredirect:s:*\nsignature:s:secret"[..]).unwrap();
+        assert_eq!(
+            i.ignored,
+            [
+                "alternate shell",
+                "drivestoredirect",
+                "password 51",
+                "signature"
+            ]
+        );
+        assert_eq!(i.connection.rdp.password_policy, PasswordPolicy::AlwaysAsk);
+        assert_eq!(i.connection.rdp.clipboard, ClipboardMode::Disabled);
+        assert!(i.connection.cert_fingerprint.is_none());
+    }
+    #[test]
+    fn quick_addresses() {
+        for (s, p) in [
+            ("pc", 3389),
+            ("127.0.0.1:443", 443),
+            ("[::1]:3391", 3391),
+            ("::1", 3389),
+            ("[::1]", 3389),
+        ] {
+            assert_eq!(new_rdp(s, "alice").unwrap().port, p);
+        }
+        for s in ["", "user@pc", "pc:0", "bad host", "https://example.com"] {
+            assert!(new_rdp(s, "alice").is_err());
+        }
+    }
+}

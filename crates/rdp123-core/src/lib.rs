@@ -9,6 +9,7 @@ pub mod framebuffer;
 pub mod gfx;
 pub mod keymap;
 pub mod profile;
+pub mod rdp_file;
 mod rdsaad;
 pub mod secrets;
 pub mod session;
@@ -25,6 +26,7 @@ pub use profile::{
     Document, GatewaySettings, GraphicsMode, PasswordPolicy, ProfileStore, RdpOptions,
     ResolutionMode, ScalingLevel, Settings, TerminalKind,
 };
+pub use rdsaad::known_entra_reason;
 pub use session::{
     spawn as spawn_session, InputEvent, PointerButton, SessionCommand, SessionConfig, SessionEvent,
     SessionHandle, REMOTE_ENDED,

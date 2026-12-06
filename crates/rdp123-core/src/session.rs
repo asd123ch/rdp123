@@ -184,6 +184,16 @@ enum LocalClipboardOfferResult {
 }
 
 impl LocalClipboardState {
+    fn replace_text(&mut self, text: String) -> u64 {
+        self.replace(
+            if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+                LocalClip::Empty
+            } else {
+                LocalClip::Text(text)
+            },
+        )
+    }
+
     fn replace(&mut self, clip: LocalClip) -> u64 {
         if self.protects_current_paste() {
             self.deferred_clip = Some(clip);
@@ -243,9 +253,11 @@ impl LocalClipboardState {
         } else {
             self.in_flight = Some(self.generation);
         }
-        Some(vec![ClipboardFormat::new(
-            ClipboardFormatId::CF_UNICODETEXT,
-        )])
+        Some(if matches!(self.clip, LocalClip::Empty) {
+            Vec::new()
+        } else {
+            vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]
+        })
     }
 
     fn mark_ready(&mut self) {
@@ -266,11 +278,10 @@ impl LocalClipboardState {
         let offer = match &self.clip {
             LocalClip::PendingFiles { .. } => return None,
             LocalClip::Files(files) => LocalClipboardOffer::Files(to_file_descriptors(files)),
-            LocalClip::Empty | LocalClip::Text(_) => {
-                LocalClipboardOffer::Text(vec![ClipboardFormat::new(
-                    ClipboardFormatId::CF_UNICODETEXT,
-                )])
-            }
+            LocalClip::Empty => LocalClipboardOffer::Text(Vec::new()),
+            LocalClip::Text(_) => LocalClipboardOffer::Text(vec![ClipboardFormat::new(
+                ClipboardFormatId::CF_UNICODETEXT,
+            )]),
         };
         self.in_flight = Some(generation);
         Some(offer)
@@ -373,9 +384,27 @@ impl LocalClipboardState {
     }
 }
 
-/// One local file (or directory) offered to the remote clipboard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileIdentity {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            modified: metadata.modified().ok(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LocalClipFile {
+    identity: FileIdentity,
     /// Absolute path on disk.
     path: std::path::PathBuf,
     /// Wire name relative to the copied selection, `\`-separated.
@@ -412,6 +441,7 @@ fn collect_clipboard_files(roots: &[std::path::PathBuf]) -> Result<Vec<LocalClip
         );
         if metadata.is_dir() {
             out.push(LocalClipFile {
+                identity: FileIdentity::from_metadata(&metadata),
                 path: path.to_path_buf(),
                 wire_name: wire_name.clone(),
                 size: 0,
@@ -424,6 +454,7 @@ fn collect_clipboard_files(roots: &[std::path::PathBuf]) -> Result<Vec<LocalClip
             }
         } else if metadata.is_file() {
             out.push(LocalClipFile {
+                identity: FileIdentity::from_metadata(&metadata),
                 path: path.to_path_buf(),
                 wire_name,
                 size: metadata.len(),
@@ -1132,6 +1163,7 @@ pub enum SessionCommand {
         height: u16,
         scale: Option<u32>,
     },
+    /// Empty text withdraws the previous clipboard offer.
     LocalClipboard(String),
     /// Synchronize text from an external macOS STT tool, then paste it at the
     /// active remote Windows caret once CLIPRDR acknowledges the offer.
@@ -1863,8 +1895,8 @@ fn absorb_offline_command(
             config.height = height;
             config.scale = scale;
         }
-        Some(SessionCommand::LocalClipboard(text)) if text.len() <= MAX_CLIPBOARD_TEXT_BYTES => {
-            local_clip.lock().unwrap().replace(LocalClip::Text(text));
+        Some(SessionCommand::LocalClipboard(text)) => {
+            local_clip.lock().unwrap().replace_text(text);
         }
         Some(SessionCommand::PasteLocalClipboard(text))
             if text.len() <= MAX_CLIPBOARD_TEXT_BYTES =>
@@ -2705,15 +2737,8 @@ async fn handle_command(
             *pending_resize = Some((width, height, scale));
         }
         SessionCommand::LocalClipboard(text) => {
-            if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
-                tracing::warn!(
-                    "local clipboard text is too large to redirect ({} bytes)",
-                    text.len()
-                );
-                return Ok(false);
-            }
             let _ = file_worker.submit(ClipSignal::InvalidateRemoteFiles);
-            let generation = local_clip.lock().unwrap().replace(LocalClip::Text(text));
+            let generation = local_clip.lock().unwrap().replace_text(text);
             advertise_local_clipboard(generation, local_clip, active_stage, out_tx).await?;
         }
         SessionCommand::PasteLocalClipboard(text) => {
@@ -3704,13 +3729,34 @@ fn local_file_contents_response(
     }
 
     let requested = request.requested_size.min(MAX_FILE_CHUNK_BYTES) as usize;
-    let mut open = match std::fs::File::open(&file.path) {
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Darwin sys/fcntl.h: reject a swapped symlink and never wait on a FIFO.
+        const O_NOFOLLOW: i32 = 0x100;
+        const O_NONBLOCK: i32 = 0x04;
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if !file.path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return error;
+    }
+    let mut open = match options.open(&file.path) {
         Ok(open) => open,
         Err(e) => {
             tracing::warn!("clipboard: cannot open {}: {e}", file.path.display());
             return error;
         }
     };
+    // Check the handle we actually read, not the path before opening.
+    let matches_offer = |m: std::fs::Metadata| {
+        m.is_file() && m.len() == file.size && FileIdentity::from_metadata(&m) == file.identity
+    };
+    if !open.metadata().is_ok_and(matches_offer) {
+        return error;
+    }
     if let Err(e) = open.seek(std::io::SeekFrom::Start(request.position)) {
         tracing::warn!("clipboard: seek in {} failed: {e}", file.path.display());
         return error;
@@ -3726,6 +3772,9 @@ fn local_file_contents_response(
                 return error;
             }
         }
+    }
+    if !open.metadata().is_ok_and(matches_offer) {
+        return error;
     }
     data.truncate(filled);
     FileContentsResponse::new_data_response(request.stream_id, data)
@@ -4908,9 +4957,73 @@ mod tests {
     }
 
     #[test]
+    fn empty_clipboard_withdraws_the_previous_offer() {
+        let mut state = LocalClipboardState::default();
+        state.mark_ready();
+        let old = state.replace(LocalClip::Text("previous".into()));
+        state.begin_offer(old).unwrap();
+        state.complete_offer(true);
+        let clear = state.replace_text(String::new());
+        let Some(super::LocalClipboardOffer::Text(formats)) = state.begin_offer(clear) else {
+            panic!("missing withdrawal");
+        };
+        assert!(
+            formats.is_empty(),
+            "must not advertise Unicode text after clearing"
+        );
+        state.reset_connection();
+        assert!(state.begin_initial_offer().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replaced_file_is_not_served() {
+        let root = std::env::temp_dir().join(format!("rdp123-swap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("item");
+        let original = root.join("original");
+        std::fs::write(&path, b"abc").unwrap();
+        let files = super::collect_clipboard_files(std::slice::from_ref(&path)).unwrap();
+        let local: LocalClipState = Default::default();
+        local
+            .lock()
+            .unwrap()
+            .replace(LocalClip::Files(files.clone()));
+        let request = FileContentsRequest {
+            stream_id: 1,
+            index: 0,
+            flags: FileContentsFlags::RANGE,
+            position: 0,
+            requested_size: 3,
+            data_id: None,
+        };
+        assert!(
+            super::local_file_for_request(&local, ClipboardMode::Bidirectional, &request).is_some()
+        );
+        local.lock().unwrap().replace_text(String::new());
+        assert!(
+            super::local_file_for_request(&local, ClipboardMode::Bidirectional, &request).is_none()
+        );
+        let read = || super::local_file_contents_response(files.first(), &request);
+        assert_eq!(read().data(), b"abc");
+        std::fs::rename(&path, &original).unwrap();
+        std::fs::write(&path, b"xyz").unwrap();
+        let replacement = read();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&original, &path).unwrap();
+        let symlink = read();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            replacement.is_error(),
+            "served a replacement with the same size"
+        );
+        assert!(symlink.is_error(), "followed a substituted symlink");
+    }
+
+    #[test]
     fn file_clipboard_waits_for_cliprdr_initialization() {
         let mut state = LocalClipboardState::default();
         let generation = state.replace(LocalClip::Files(vec![LocalClipFile {
+            identity: Default::default(),
             path: "/tmp/report.txt".into(),
             wire_name: "report.txt".to_string(),
             size: 7,
@@ -4940,6 +5053,7 @@ mod tests {
         let mut state = LocalClipboardState::default();
         state.mark_ready();
         let generation = state.replace(LocalClip::Files(vec![LocalClipFile {
+            identity: Default::default(),
             path: "/tmp/report.txt".into(),
             wire_name: "report.txt".to_string(),
             size: 7,
@@ -5013,12 +5127,9 @@ mod tests {
         ));
         std::fs::write(&root, b"abc").unwrap();
         let mut state = LocalClipboardState::default();
-        state.replace(LocalClip::Files(vec![LocalClipFile {
-            path: root.clone(),
-            wire_name: "test.txt".to_string(),
-            size: 3,
-            is_dir: false,
-        }]));
+        state.replace(LocalClip::Files(
+            super::collect_clipboard_files(std::slice::from_ref(&root)).unwrap(),
+        ));
         // A deliberately small queue reproduces Windows pipelining multiple
         // requests before the session loop has drained the first response.
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -5050,6 +5161,7 @@ mod tests {
             let ClipSignal::SubmitFileContents(response) = signal else {
                 panic!("expected a file contents response");
             };
+            assert_eq!(response.data(), b"a");
             received.push(response.stream_id());
         }
         received.sort_unstable();
@@ -5069,12 +5181,10 @@ mod tests {
             .map(|n| (n % 251) as u8)
             .collect();
         std::fs::write(&source, &data).unwrap();
-        let source_file = LocalClipFile {
-            path: source.clone(),
-            wire_name: "report.txt".to_string(),
-            size: data.len() as u64,
-            is_dir: false,
-        };
+        let mut source_file = super::collect_clipboard_files(std::slice::from_ref(&source))
+            .unwrap()
+            .remove(0);
+        source_file.wire_name = "report.txt".into();
 
         let (client_tx, mut client_rx) = tokio::sync::mpsc::channel(8);
         let (server_tx, mut server_rx) = tokio::sync::mpsc::channel(8);
@@ -5116,10 +5226,36 @@ mod tests {
         let replies = deliver_cliprdr(initial, &mut server);
         let trailing = deliver_cliprdr(replies, &mut client);
         assert!(trailing.is_empty());
-        while server_rx.try_recv().is_ok() {
-            // The simulated server backend observes the client's initial text
-            // offer; it is unrelated to the file transfer under test.
-        }
+        assert!(matches!(
+            server_rx.try_recv(),
+            Ok(ClipSignal::InvalidateRemoteFiles)
+        ));
+
+        assert!(client_state.lock().unwrap().is_ready());
+        // A withdrawal must also reach a peer after the initial handshake.
+        let sender = client
+            .channel_processor_downcast_mut::<CliprdrClient>()
+            .unwrap();
+        let files = sender
+            .initiate_file_copy(to_file_descriptors(std::slice::from_ref(&source_file)))
+            .unwrap();
+        let replies = deliver_cliprdr(files.into(), &mut server);
+        deliver_cliprdr(replies, &mut client);
+        assert!(matches!(
+            server_rx.try_recv(),
+            Ok(ClipSignal::InitiatePaste(_))
+        ));
+        let clear = client
+            .channel_processor_downcast_mut::<CliprdrClient>()
+            .unwrap()
+            .initiate_copy(&[])
+            .unwrap();
+        let replies = deliver_cliprdr(clear.into(), &mut server);
+        deliver_cliprdr(replies, &mut client);
+        assert!(matches!(
+            server_rx.try_recv(),
+            Ok(ClipSignal::InvalidateRemoteFiles)
+        ));
 
         // The simulated Windows side advertises a copied file. RDP123 requests
         // its file list using IronRDP's normal delayed-rendering exchange.
@@ -5593,6 +5729,12 @@ mod tests {
             &local_clip.lock().unwrap().clip,
             LocalClip::Text(text) if text == "latest"
         ));
+        absorb_offline_command(
+            Some(SessionCommand::LocalClipboard(String::new())),
+            &mut config,
+            &local_clip,
+        );
+        assert!(matches!(local_clip.lock().unwrap().clip, LocalClip::Empty));
     }
 
     #[test]
@@ -5828,18 +5970,21 @@ mod tests {
 
         let files = vec![
             LocalClipFile {
+                identity: Default::default(),
                 path: "/tmp/report.pdf".into(),
                 wire_name: "report.pdf".to_string(),
                 size: 1234,
                 is_dir: false,
             },
             LocalClipFile {
+                identity: Default::default(),
                 path: "/tmp/project".into(),
                 wire_name: "project".to_string(),
                 size: 0,
                 is_dir: true,
             },
             LocalClipFile {
+                identity: Default::default(),
                 path: "/tmp/project/src/main.rs".into(),
                 wire_name: "project\\src\\main.rs".to_string(),
                 size: 7,
