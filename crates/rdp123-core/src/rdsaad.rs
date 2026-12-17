@@ -25,13 +25,16 @@ use zeroize::Zeroizing;
 
 use crate::session::SessionEvent;
 
-const CLIENT_ID: &str = "a85cf173-4192-42f8-81fa-777a763e6e2c";
+pub(crate) const CLIENT_ID: &str = "a85cf173-4192-42f8-81fa-777a763e6e2c";
 // The ms-appx-web redirect used by Windows Web Account Manager expects the
 // Windows AAD broker and can leave a macOS web view spinning after MFA. Use
 // the public-client native redirect also used by FreeRDP's browser flow.
-const REDIRECT_URI: &str = "https://login.microsoftonline.com/common/oauth2/nativeclient";
-const AUTHORIZE_ENDPOINT: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
-const TOKEN_ENDPOINT: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
+pub(crate) const REDIRECT_URI: &str =
+    "https://login.microsoftonline.com/common/oauth2/nativeclient";
+pub(crate) const AUTHORIZE_ENDPOINT: &str =
+    "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
+pub(crate) const TOKEN_ENDPOINT: &str =
+    "https://login.microsoftonline.com/common/oauth2/v2.0/token";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 const INTERACTIVE_AUTH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
@@ -263,7 +266,7 @@ impl RdsAadClient {
     }
 }
 
-fn random_state() -> Result<String> {
+pub(crate) fn random_state() -> Result<String> {
     let rng = SystemRandom::new();
     let mut bytes = [0_u8; 32];
     aws_lc_rs::rand::SecureRandom::fill(&rng, &mut bytes)
@@ -271,7 +274,7 @@ fn random_state() -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn authorization_code(redirected: &str, expected_state: &str) -> Result<String> {
+pub(crate) fn authorization_code(redirected: &str, expected_state: &str) -> Result<String> {
     let url = Url::parse(redirected).context("Microsoft returned an invalid redirect URL")?;
     let expected = Url::parse(REDIRECT_URI).expect("static Microsoft redirect URL is valid");
     if url.scheme() != expected.scheme()

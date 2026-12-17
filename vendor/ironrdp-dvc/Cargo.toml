@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.94"
 name = "ironrdp-dvc"
-version = "0.10.0"
+version = "0.10.1"
 authors = [
     "Devolutions Inc. <infos@devolutions.net>",
     "Teleport <goteleport.com>",
@@ -59,11 +59,11 @@ version = "0.3"
 features = ["alloc"]
 
 [dependencies.ironrdp-pdu]
-version = "0.11"
+version = "0.11.1"
 features = ["alloc"]
 
 [dependencies.ironrdp-svc]
-version = "0.10"
+version = "0.10.1"
 
 [dependencies.tracing]
 version = "0.1"

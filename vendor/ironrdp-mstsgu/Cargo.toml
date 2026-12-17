@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.94"
 name = "ironrdp-mstsgu"
-version = "0.1.0"
+version = "0.1.1"
 authors = [
     "Devolutions Inc. <infos@devolutions.net>",
     "Teleport <goteleport.com>",
@@ -104,13 +104,13 @@ features = ["std"]
 version = "0.2"
 
 [dependencies.ironrdp-tls]
-version = "0.3.0"
+version = "0.3.1"
 
 [dependencies.log]
 version = "0.4"
 
 [dependencies.picky]
-version = "=7.0.0-rc.26"
+version = "=7.0.0-rc.31"
 optional = true
 
 [dependencies.picky-asn1-der]
@@ -118,11 +118,11 @@ version = "0.5"
 optional = true
 
 [dependencies.picky-asn1-x509]
-version = "0.15"
+version = "0.16"
 optional = true
 
 [dependencies.sspi]
-version = "0.23"
+version = "0.24"
 features = ["network_client"]
 
 [dependencies.tokio]

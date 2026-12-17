@@ -71,6 +71,27 @@ pub struct SharedFramebuffer {
 }
 
 impl SharedFramebuffer {
+    /// IronRDP's high-level client supplies packed 0x00RRGGBB dirty rectangles.
+    pub(crate) fn blit_desktop(&self, update: &ironrdp_client::rdp::DesktopUpdate) {
+        let mut inner = self.inner.lock().unwrap();
+        if (inner.width, inner.height) != (update.width().get(), update.height().get()) {
+            return;
+        }
+        let r = update.region();
+        let left = usize::from(r.left);
+        let top = usize::from(r.top);
+        let right = usize::from(r.right) + 1;
+        let stride = usize::from(inner.width);
+        for (row, source) in update.buffer().chunks_exact(right - left).enumerate() {
+            let start = ((top + row) * stride + left) * 4;
+            let dest = &mut inner.pixels[start..start + source.len() * 4];
+            for (out, pixel) in dest.as_chunks_mut::<4>().0.iter_mut().zip(source) {
+                out.copy_from_slice(&(pixel | 0xff00_0000).to_le_bytes());
+            }
+        }
+        inner.mark_dirty(left, top, right, usize::from(r.bottom) + 1);
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner {
@@ -236,6 +257,32 @@ mod tests {
 
     fn filled_rect(width: u16, height: u16) -> Vec<u8> {
         vec![0xAB; usize::from(width) * usize::from(height) * BYTES_PER_PIXEL]
+    }
+
+    #[test]
+    fn azure_update_writes_only_the_packed_rectangle_in_bgra() {
+        use ironrdp_client::rdp::DesktopUpdate;
+        use ironrdp_pdu::geometry::InclusiveRectangle;
+        let fb = SharedFramebuffer::new();
+        fb.resize(3, 2);
+        let update = DesktopUpdate::new(
+            vec![0x112233, 0x445566],
+            3.try_into().unwrap(),
+            2.try_into().unwrap(),
+            InclusiveRectangle {
+                left: 1,
+                top: 0,
+                right: 1,
+                bottom: 1,
+            },
+        )
+        .unwrap();
+        fb.blit_desktop(&update);
+        let mut image = Vec::new();
+        fb.present_into(&mut image, 0).unwrap();
+        assert_eq!(&image[4..8], &[0x33, 0x22, 0x11, 255]);
+        assert_eq!(&image[16..20], &[0x66, 0x55, 0x44, 255]);
+        assert_eq!(&image[8..16], &[0; 8]);
     }
 
     #[test]

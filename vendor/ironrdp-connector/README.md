@@ -1,9 +1,9 @@
 # IronRDP Connector
 
-RDP123 uses the published 0.12.0 sources with two local build adjustments:
-smart-card dependencies are optional, and the Kerberos configuration adapter
-uses SSPI 0.23.1's `KdcResolution` API. Entra and EGFX negotiation use the
-upstream implementations.
+RDP123 uses the published 0.13.0 sources with smart-card support behind
+the optional `scard` feature. Entra and EGFX negotiation use the upstream
+implementations. Without `scard`, the smart-card credential variant remains
+uninhabited so that `ironrdp-client` can match it without pulling in a card backend.
 
 Abstract state machine to drive an RDP connection sequence.
 

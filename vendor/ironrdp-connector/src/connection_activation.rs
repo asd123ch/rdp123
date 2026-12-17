@@ -12,6 +12,15 @@ use crate::{
     MonotonicInstant, Sequence, State, Written, general_err, reason_err,
 };
 
+/// The largest desktop width or height accepted from the server's Bitmap capability set.
+///
+/// The Bitmap capability itself leaves these fields unconstrained, so this reuses the virtual desktop limit of the
+/// [Client Monitor Data], which servers enforce (`ERRINFO_VIRTUALDESKTOPTOOLARGE`). It bounds the framebuffer
+/// clients allocate from the negotiated size.
+///
+/// [Client Monitor Data]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a8029f8e-01e1-4f19-af67-bcad5bdef624
+const MAX_DESKTOP_DIM: u16 = 32766;
+
 /// Represents the Capability Exchange and Connection Finalization phases
 /// of the connection sequence (section [1.3.1.1]).
 ///
@@ -251,6 +260,11 @@ impl Sequence for ConnectionActivationSequence {
 
                 let window_list = server_window_list(&capability_sets);
                 let window_support_level = negotiated_window_support_level(window_list.as_ref());
+                let rail_support_level = negotiated_rail_support_level(
+                    self.config.remote_application_mode,
+                    self.config.rail_support_level,
+                    &capability_sets,
+                );
 
                 let (refresh_rect_support, suppress_output_support) = capability_sets
                     .iter()
@@ -300,19 +314,46 @@ impl Sequence for ConnectionActivationSequence {
                 //
                 // [TS_UD_CS_CORE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
                 // [DISPLAYCONTROL_MONITOR_LAYOUT]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/ea2de591-9203-42cd-9908-be7a55237d1c
-                let desktop_size = capability_sets
-                    .iter()
-                    .find_map(|c| match c {
-                        CapabilitySet::Bitmap(b) => Some(DesktopSize {
-                            width: b.desktop_width,
-                            height: b.desktop_height,
-                        }),
-                        _ => None,
+                let server_bitmap = capability_sets.iter().find_map(|c| match c {
+                    CapabilitySet::Bitmap(b) => Some(b),
+                    _ => None,
+                });
+                let desktop_size = server_bitmap
+                    .map(|b| DesktopSize {
+                        width: b.desktop_width,
+                        height: b.desktop_height,
                     })
                     .unwrap_or(DesktopSize {
                         width: self.config.desktop_size.width,
                         height: self.config.desktop_size.height,
                     });
+
+                // The server sets preferredBitsPerPixel to the session color depth ([MS-RDPBCGR] 2.2.7.1.2), which order
+                // colors and cached bitmaps are encoded at.
+                //
+                // [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+                let drawing_orders_color_depth = self
+                    .config
+                    .bitmap
+                    .as_ref()
+                    .filter(|bitmap| bitmap.drawing_orders)
+                    .map(|bitmap| {
+                        server_bitmap
+                            .map(|b| u32::from(b.pref_bits_per_pix))
+                            .filter(|color_depth| matches!(color_depth, 8 | 15 | 16 | 24 | 32))
+                            .unwrap_or(bitmap.color_depth)
+                    });
+
+                if !(1..=MAX_DESKTOP_DIM).contains(&desktop_size.width)
+                    || !(1..=MAX_DESKTOP_DIM).contains(&desktop_size.height)
+                {
+                    return Err(reason_err!(
+                        "ConnectionActivation::CapabilitiesExchange",
+                        "negotiated desktop size {}x{} is outside the supported range",
+                        desktop_size.width,
+                        desktop_size.height
+                    ));
+                }
 
                 let share_id = share_control_ctx.share_id;
 
@@ -341,6 +382,8 @@ impl Sequence for ConnectionActivationSequence {
                         refresh_rect_support,
                         suppress_output_support,
                         window_support_level,
+                        rail_support_level,
+                        drawing_orders_color_depth,
                         connection_finalization: ConnectionFinalizationSequence::new(
                             self.io_channel_id,
                             self.user_channel_id,
@@ -357,6 +400,8 @@ impl Sequence for ConnectionActivationSequence {
                 refresh_rect_support,
                 suppress_output_support,
                 window_support_level,
+                rail_support_level,
+                drawing_orders_color_depth,
                 mut connection_finalization,
             } => {
                 debug!("Connection Finalization");
@@ -372,6 +417,8 @@ impl Sequence for ConnectionActivationSequence {
                         refresh_rect_support,
                         suppress_output_support,
                         window_support_level,
+                        rail_support_level,
+                        drawing_orders_color_depth,
                         connection_finalization,
                     }
                 } else {
@@ -386,6 +433,8 @@ impl Sequence for ConnectionActivationSequence {
                         refresh_rect_support,
                         suppress_output_support,
                         window_support_level,
+                        rail_support_level,
+                        drawing_orders_color_depth,
                     }
                 };
 
@@ -415,6 +464,13 @@ pub enum ConnectionActivationState {
         suppress_output_support: bool,
         /// The server-negotiated Window List support level.
         window_support_level: Option<WindowSupportLevel>,
+        /// The RemoteApp support levels both the client and the server advertise.
+        rail_support_level: Option<RailSupportLevel>,
+        /// The session color depth drawing orders are encoded at, when the client advertised them
+        /// (`BitmapConfig::drawing_orders`): the server's `preferredBitsPerPixel` ([MS-RDPBCGR] 2.2.7.1.2).
+        ///
+        /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+        drawing_orders_color_depth: Option<u32>,
         connection_finalization: ConnectionFinalizationSequence,
     },
     Finalized {
@@ -437,6 +493,17 @@ pub enum ConnectionActivationState {
         suppress_output_support: bool,
         /// The server-negotiated Window List support level.
         window_support_level: Option<WindowSupportLevel>,
+        /// The RemoteApp support levels both the client and the server advertise ([MS-RDPERP] 2.2.1.1.1).
+        ///
+        /// `None` outside RemoteApp mode or when the server sent no Remote Programs Capability Set.
+        ///
+        /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
+        rail_support_level: Option<RailSupportLevel>,
+        /// The session color depth drawing orders are encoded at, when the client advertised them
+        /// (`BitmapConfig::drawing_orders`): the server's `preferredBitsPerPixel` ([MS-RDPBCGR] 2.2.7.1.2).
+        ///
+        /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+        drawing_orders_color_depth: Option<u32>,
     },
     /// The server sent a Server Redirection PDU: the client must close this connection and connect to the target it
     /// describes ([MS-RDPBCGR] 3.2.5.13.1).
@@ -498,6 +565,27 @@ fn negotiated_window_support_level(window_list: Option<&WindowList>) -> Option<W
     })
 }
 
+/// The RemoteApp support levels both the client, at `client_level`, and the server advertise, in
+/// RemoteApp mode: optional RemoteApp features are used only when both endpoints support them
+/// ([MS-RDPERP] 2.2.1.1.1).
+///
+/// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
+fn negotiated_rail_support_level(
+    remote_application_mode: bool,
+    client_level: RailSupportLevel,
+    server_capability_sets: &[CapabilitySet],
+) -> Option<RailSupportLevel> {
+    if !remote_application_mode {
+        return None;
+    }
+    server_capability_sets
+        .iter()
+        .find_map(|capability_set| match capability_set {
+            CapabilitySet::Rail(rail) => Some(rail.support_level & client_level),
+            _ => None,
+        })
+}
+
 fn remote_app_rail_capability(
     remote_application_mode: bool,
     rail_support_level: RailSupportLevel,
@@ -544,11 +632,9 @@ fn create_client_confirm_active(
     window_list: Option<WindowList>,
 ) -> ConnectorResult<rdp::capability_sets::ClientConfirmActive> {
     use ironrdp_pdu::rdp::capability_sets::{
-        BITMAP_CACHE_ENTRIES_NUM, Bitmap, BitmapCache, BitmapDrawingFlags, Brush, CacheDefinition, CacheEntry,
-        ClientConfirmActive, CmdFlags, DemandActive, FrameAcknowledge, GLYPH_CACHE_NUM, General, GeneralExtraFlags,
-        GlyphCache, GlyphSupportLevel, Input, LargePointer, LargePointerSupportFlags, MultifragmentUpdate,
-        OffscreenBitmapCache, Order, OrderFlags, OrderSupportExFlags, Pointer, SERVER_CHANNEL_ID, Sound, SoundFlags,
-        SupportLevel, SurfaceCommands, VirtualChannel, VirtualChannelFlags,
+        Bitmap, BitmapDrawingFlags, ClientConfirmActive, CmdFlags, DemandActive, FrameAcknowledge, General,
+        GeneralExtraFlags, Input, LargePointer, LargePointerSupportFlags, MultifragmentUpdate, Pointer,
+        SERVER_CHANNEL_ID, Sound, SoundFlags, SurfaceCommands, VirtualChannel, VirtualChannelFlags,
     };
 
     let remote_app_rail_capability = remote_app_rail_capability(
@@ -575,13 +661,20 @@ fn create_client_confirm_active(
         BitmapDrawingFlags::ALLOW_SKIP_ALPHA
     };
 
+    let drawing_orders =
+        DrawingOrderCapabilities::new(config.bitmap.as_ref().is_some_and(|bitmap| bitmap.drawing_orders));
+
     let bitmap_codecs = config.bitmap.as_ref().map(|bitmap| bitmap.codecs.clone());
     let enable_surface_commands = bitmap_codecs.as_ref().is_some_and(|codecs| !codecs.0.is_empty());
 
     server_capability_sets.extend_from_slice(&[
         CapabilitySet::General(General {
             major_platform_type: config.platform,
-            extra_flags: GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED | GeneralExtraFlags::NO_BITMAP_COMPRESSION_HDR,
+            // Windows Server 2012 sends no graphics at all to a client that leaves LONG_CREDENTIALS_SUPPORTED
+            // unset, although the logon completes. The session decodes the long logon notification it selects.
+            extra_flags: GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED
+                | GeneralExtraFlags::NO_BITMAP_COMPRESSION_HDR
+                | GeneralExtraFlags::LONG_CREDENTIALS_SUPPORTED,
             ..Default::default()
         }),
         CapabilitySet::Bitmap(Bitmap {
@@ -592,21 +685,11 @@ fn create_client_confirm_active(
             desktop_resize_flag: true,
             drawing_flags,
         }),
-        CapabilitySet::Order(Order::new(
-            OrderFlags::NEGOTIATE_ORDER_SUPPORT | OrderFlags::ZERO_BOUNDS_DELTAS_SUPPORT,
-            OrderSupportExFlags::empty(),
-            0,
-            0,
-        )),
-        CapabilitySet::BitmapCache(BitmapCache {
-            caches: [CacheEntry {
-                entries: 0,
-                max_cell_size: 0,
-            }; BITMAP_CACHE_ENTRIES_NUM],
-        }),
+        drawing_orders.order,
+        drawing_orders.bitmap_cache,
         CapabilitySet::Input(Input {
             input_flags: InputFlags::all(),
-            keyboard_layout: 0,
+            keyboard_layout: config.keyboard_layout,
             keyboard_type: Some(config.keyboard_type),
             keyboard_subtype: config.keyboard_subtype,
             keyboard_function_key: config.keyboard_functional_keys_count,
@@ -617,25 +700,9 @@ fn create_client_confirm_active(
             color_pointer_cache_size: DEFAULT_POINTER_CACHE_SIZE,
             pointer_cache_size: DEFAULT_POINTER_CACHE_SIZE,
         }),
-        CapabilitySet::Brush(Brush {
-            support_level: SupportLevel::Default,
-        }),
-        CapabilitySet::GlyphCache(GlyphCache {
-            glyph_cache: [CacheDefinition {
-                entries: 0,
-                max_cell_size: 0,
-            }; GLYPH_CACHE_NUM],
-            frag_cache: CacheDefinition {
-                entries: 0,
-                max_cell_size: 0,
-            },
-            glyph_support_level: GlyphSupportLevel::None,
-        }),
-        CapabilitySet::OffscreenBitmapCache(OffscreenBitmapCache {
-            is_supported: false,
-            cache_size: 0,
-            cache_entries: 0,
-        }),
+        drawing_orders.brush,
+        drawing_orders.glyph_cache,
+        drawing_orders.offscreen_bitmap_cache,
         CapabilitySet::VirtualChannel(VirtualChannel {
             flags: VirtualChannelFlags::NO_COMPRESSION,
             chunk_size: Some(0), // ignored
@@ -694,6 +761,134 @@ fn create_client_confirm_active(
     })
 }
 
+/// The capability sets that describe drawing order support ([MS-RDPBCGR] 2.2.7.1.3 to 2.2.7.1.9).
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr
+struct DrawingOrderCapabilities {
+    order: CapabilitySet,
+    bitmap_cache: CapabilitySet,
+    brush: CapabilitySet,
+    glyph_cache: CapabilitySet,
+    offscreen_bitmap_cache: CapabilitySet,
+}
+
+impl DrawingOrderCapabilities {
+    fn new(enabled: bool) -> Self {
+        use ironrdp_pdu::orders::ClientCacheLimits;
+        use ironrdp_pdu::rdp::capability_sets::{
+            BITMAP_CACHE_ENTRIES_NUM, BitmapCache, BitmapCacheRev2, Brush, CacheDefinition, CacheEntry, CacheFlags,
+            CellInfo, GLYPH_CACHE_NUM, GlyphCache, GlyphSupportLevel, OffscreenBitmapCache, Order, OrderFlags,
+            OrderSupportExFlags, OrderSupportIndex, SupportLevel,
+        };
+
+        if !enabled {
+            return Self {
+                order: CapabilitySet::Order(Order::new(
+                    OrderFlags::NEGOTIATE_ORDER_SUPPORT | OrderFlags::ZERO_BOUNDS_DELTAS_SUPPORT,
+                    OrderSupportExFlags::empty(),
+                    0,
+                    0,
+                )),
+                bitmap_cache: CapabilitySet::BitmapCache(BitmapCache {
+                    caches: [CacheEntry {
+                        entries: 0,
+                        max_cell_size: 0,
+                    }; BITMAP_CACHE_ENTRIES_NUM],
+                }),
+                brush: CapabilitySet::Brush(Brush {
+                    support_level: SupportLevel::Default,
+                }),
+                glyph_cache: CapabilitySet::GlyphCache(GlyphCache {
+                    glyph_cache: [CacheDefinition {
+                        entries: 0,
+                        max_cell_size: 0,
+                    }; GLYPH_CACHE_NUM],
+                    frag_cache: CacheDefinition {
+                        entries: 0,
+                        max_cell_size: 0,
+                    },
+                    glyph_support_level: GlyphSupportLevel::None,
+                }),
+                offscreen_bitmap_cache: CapabilitySet::OffscreenBitmapCache(OffscreenBitmapCache {
+                    is_supported: false,
+                    cache_size: 0,
+                    cache_entries: 0,
+                }),
+            };
+        }
+
+        let limits = ClientCacheLimits::DEFAULT;
+
+        let mut order = Order::new(
+            OrderFlags::NEGOTIATE_ORDER_SUPPORT
+                | OrderFlags::ZERO_BOUNDS_DELTAS_SUPPORT
+                | OrderFlags::COLOR_INDEX_SUPPORT
+                | OrderFlags::ORDER_FLAGS_EXTRA_FLAGS,
+            OrderSupportExFlags::ALTSEC_FRAME_MARKER_SUPPORT,
+            0,
+            0,
+        );
+        // The orders the session renders.
+        // OpaqueRect has no index of its own: TS_NEG_PATBLT_INDEX covers it ([MS-RDPBCGR] 2.2.7.1.3).
+        for index in [
+            OrderSupportIndex::DstBlt,
+            OrderSupportIndex::PatBlt,
+            OrderSupportIndex::ScrBlt,
+            OrderSupportIndex::MemBlt,
+            OrderSupportIndex::Mem3Blt,
+            OrderSupportIndex::LineTo,
+            OrderSupportIndex::MultiDstBlt,
+            OrderSupportIndex::MultiPatBlt,
+            OrderSupportIndex::MultiScrBlt,
+            OrderSupportIndex::MultiOpaqueRect,
+            OrderSupportIndex::Fast,
+            OrderSupportIndex::Polyline,
+            OrderSupportIndex::FastGlyph,
+            OrderSupportIndex::Index,
+        ] {
+            order.set_support_flag(index, true);
+        }
+
+        let mut cache_cell_info = [CellInfo {
+            num_entries: 0,
+            is_cache_persistent: false,
+        }; 5];
+        for (cell, entries) in cache_cell_info.iter_mut().zip(limits.bitmap_cache_entries) {
+            cell.num_entries = u32::from(entries);
+        }
+
+        let glyph_cache = limits
+            .glyph_caches
+            .map(|(entries, max_cell_size)| CacheDefinition { entries, max_cell_size });
+
+        Self {
+            order: CapabilitySet::Order(order),
+            bitmap_cache: CapabilitySet::BitmapCacheRev2(BitmapCacheRev2 {
+                cache_flags: CacheFlags::ALLOW_CACHE_WAITING_LIST_FLAG,
+                num_cell_caches: 3,
+                cache_cell_info,
+            }),
+            // The session draws 8x8 color brushes only.
+            brush: CapabilitySet::Brush(Brush {
+                support_level: SupportLevel::Color8x8,
+            }),
+            glyph_cache: CapabilitySet::GlyphCache(GlyphCache {
+                glyph_cache,
+                frag_cache: CacheDefinition {
+                    entries: limits.fragment_cache.0,
+                    max_cell_size: limits.fragment_cache.1,
+                },
+                glyph_support_level: GlyphSupportLevel::Full,
+            }),
+            offscreen_bitmap_cache: CapabilitySet::OffscreenBitmapCache(OffscreenBitmapCache {
+                is_supported: true,
+                cache_size: limits.offscreen_cache.0,
+                cache_entries: limits.offscreen_cache.1,
+            }),
+        }
+    }
+}
+
 /// Returns the color depth requested by the client configuration for the Bitmap Capability Set.
 ///
 /// [MS-RDPBCGR] requires `preferredBitsPerPixel` to match the requested Client Core Data color
@@ -723,8 +918,8 @@ mod tests {
     };
 
     use super::{
-        create_client_confirm_active, negotiated_window_support_level, remote_app_rail_capability,
-        requested_bitmap_color_depth, server_window_list,
+        create_client_confirm_active, negotiated_rail_support_level, negotiated_window_support_level,
+        remote_app_rail_capability, requested_bitmap_color_depth, server_window_list,
     };
     use crate::{BitmapConfig, Config, Credentials, DesktopSize};
 
@@ -736,6 +931,7 @@ mod tests {
                 color_depth: u32::from(expected_color_depth),
                 lossy_compression: false,
                 codecs: BitmapCodecs(Vec::new()),
+                drawing_orders: false,
             };
 
             assert_eq!(
@@ -743,6 +939,29 @@ mod tests {
                 expected_color_depth
             );
         }
+    }
+
+    // oracle: spec MS-RDPERP §2.2.1.1.1 (an optional RemoteApp feature needs its RailSupportLevel bit
+    // from both the client and the server)
+    #[test]
+    fn rail_support_level_is_what_both_endpoints_advertise() {
+        let client = RailSupportLevel::SUPPORTED | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED;
+        let server = |level| vec![CapabilitySet::Rail(Rail { support_level: level })];
+
+        assert_eq!(
+            negotiated_rail_support_level(
+                true,
+                client,
+                &server(client | RailSupportLevel::DOCKED_LANGBAR_SUPPORTED)
+            ),
+            Some(client)
+        );
+        assert_eq!(
+            negotiated_rail_support_level(true, client, &server(RailSupportLevel::SUPPORTED)),
+            Some(RailSupportLevel::SUPPORTED)
+        );
+        assert_eq!(negotiated_rail_support_level(true, client, &[]), None);
+        assert_eq!(negotiated_rail_support_level(false, client, &server(client)), None);
     }
 
     #[test]
@@ -821,6 +1040,34 @@ mod tests {
     }
 
     #[test]
+    fn input_capability_carries_configured_keyboard_layout() {
+        // oracle: spec MS-RDPBCGR §2.2.7.1.6
+        let mut config = test_config(None);
+        config.keyboard_layout = 0x409;
+
+        let confirm = create_client_confirm_active(
+            &config,
+            Vec::new(),
+            DesktopSize {
+                width: 1024,
+                height: 768,
+            },
+            None,
+        )
+        .unwrap();
+
+        let input = confirm
+            .pdu
+            .capability_sets
+            .iter()
+            .find_map(|capability| match capability {
+                CapabilitySet::Input(input) => Some(input),
+                _ => None,
+            });
+        assert_eq!(input.map(|input| input.keyboard_layout), Some(0x409));
+    }
+
+    #[test]
     fn confirm_active_omits_surface_capabilities_without_bitmap_codecs() {
         for bitmap in [
             None,
@@ -828,6 +1075,7 @@ mod tests {
                 color_depth: 32,
                 lossy_compression: false,
                 codecs: BitmapCodecs(Vec::new()),
+                drawing_orders: false,
             }),
         ] {
             let confirm = create_client_confirm_active(
@@ -879,6 +1127,7 @@ mod tests {
                 color_depth: 32,
                 lossy_compression: false,
                 codecs: codecs.clone(),
+                drawing_orders: false,
             })),
             Vec::new(),
             DesktopSize {
@@ -910,6 +1159,10 @@ mod tests {
         )));
     }
 
+    #[expect(
+        deprecated,
+        reason = "a `Config` literal must name every field, including the deprecated one"
+    )]
     fn test_config(bitmap: Option<BitmapConfig>) -> Config {
         Config {
             desktop_size: DesktopSize {
@@ -948,12 +1201,14 @@ mod tests {
             autologon: false,
             enable_audio_playback: false,
             enable_audio_capture: false,
+            audio_playback_mode: None,
             license_cache: None,
             compression_type: None,
             enable_server_pointer: false,
             pointer_software_rendering: false,
             multitransport_flags: None,
             support_dyn_vc_gfx_protocol: false,
+            rdp_version: gcc::RdpVersion::V5_PLUS,
             performance_flags: Default::default(),
             timezone_info: Default::default(),
             alternate_shell: String::new(),

@@ -2,6 +2,7 @@
 
 mod delegate;
 mod file_pasteboard;
+mod groups;
 mod login_item;
 mod settings;
 mod ui;

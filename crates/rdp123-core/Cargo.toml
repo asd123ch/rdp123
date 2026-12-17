@@ -11,6 +11,8 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+ironrdp-client.workspace = true
+ironrdp-propertyset.workspace = true
 ironrdp-connector.workspace = true
 ironrdp-session.workspace = true
 ironrdp-graphics.workspace = true

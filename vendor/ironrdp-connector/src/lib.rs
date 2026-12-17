@@ -8,8 +8,18 @@ mod connection;
 pub mod connection_activation;
 mod connection_finalization;
 pub mod credssp;
-mod entra;
+pub mod entra;
 mod license_exchange;
+mod rdstls;
+#[cfg(all(feature = "remote-guard", not(feature = "__test")))]
+#[expect(
+    unreachable_pub,
+    reason = "items are pub for the integration test suite under the __test feature"
+)]
+mod remote_guard;
+#[cfg(all(feature = "remote-guard", feature = "__test"))]
+#[doc(hidden)]
+pub mod remote_guard;
 mod server_name;
 
 use core::any::Any;
@@ -23,14 +33,16 @@ use ironrdp_pdu::rdp::client_info::{self, PerformanceFlags, TimezoneInfo};
 use ironrdp_pdu::x224::X224;
 use ironrdp_pdu::{PduHint, gcc, x224};
 pub use sspi;
+#[cfg(feature = "scard")]
+use zeroize::Zeroize as _;
 
 pub use self::channel_connection::{ChannelConnectionSequence, ChannelConnectionState};
 pub use self::connection::{
     ClientConnector, ClientConnectorState, ConnectionOutcome, ConnectionResult, DynamicStaticChannelAttachError,
-    MultitransportResult, encode_send_data_request,
+    MultitransportResult, NetworkCharacteristics, encode_send_data_request,
 };
 pub use self::connection_finalization::{ConnectionFinalizationSequence, ConnectionFinalizationState};
-pub use self::license_exchange::{LicenseExchangeSequence, LicenseExchangeState};
+pub use self::license_exchange::{LicenseExchangeSequence, LicenseExchangeState, LicenseRng};
 pub use self::server_name::ServerName;
 pub use crate::license_exchange::LicenseCache;
 
@@ -100,12 +112,21 @@ pub struct BitmapConfig {
     pub lossy_compression: bool,
     pub color_depth: u32,
     pub codecs: BitmapCodecs,
+    /// Advertise MS-RDPEGDI drawing orders and their caches, sized by
+    /// [`ClientCacheLimits::DEFAULT`](ironrdp_pdu::orders::ClientCacheLimits::DEFAULT).
+    ///
+    /// The session must then render them: pass `ConnectionResult::drawing_orders_color_depth`, or the field of the same
+    /// name of the finalized reactivation state, to `ActiveStage::set_drawing_orders` in `ironrdp-session`.
+    /// Servers that use the graphics pipeline (EGFX) send no orders.
+    pub drawing_orders: bool,
 }
 
-#[derive(Debug, Clone)]
 #[cfg(feature = "scard")]
+#[derive(Clone)]
 pub struct SmartCardIdentity {
-    /// DER-encoded X509 certificate
+    /// DER-encoded X509 certificate.
+    ///
+    /// INVARIANT: `Debug` output reports only `certificate.len()`, never raw bytes.
     pub certificate: Vec<u8>,
     /// Smart card reader name
     pub reader_name: String,
@@ -113,22 +134,95 @@ pub struct SmartCardIdentity {
     pub container_name: String,
     /// Smart card CSP name
     pub csp_name: String,
-    /// DER-encoded RSA 2048-bit private key
-    pub private_key: Vec<u8>,
+    pub key: SmartCardKey,
 }
 
-#[derive(Debug, Clone)]
+/// Where the smart-card private key lives.
+#[cfg(feature = "scard")]
+#[derive(Clone)]
+pub enum SmartCardKey {
+    /// DER-encoded RSA 2048-bit private key, signed with by an emulated card.
+    /// The buffer is zeroized on drop.
+    ///
+    /// INVARIANT: `Debug` output reports only the key length, never raw bytes.
+    Emulated(Vec<u8>),
+    /// A physical card accessed through the platform backend the caller selects, such as
+    /// `sspi::SmartCardType::WindowsNative`.
+    Device(sspi::SmartCardType),
+}
+
+#[cfg(feature = "scard")]
+impl fmt::Debug for SmartCardKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Emulated(key) => f.debug_struct("Emulated").field("len", &key.len()).finish(),
+            Self::Device(backend) => f.debug_tuple("Device").field(backend).finish(),
+        }
+    }
+}
+
+#[cfg(feature = "scard")]
+impl Drop for SmartCardKey {
+    fn drop(&mut self) {
+        if let Self::Emulated(key) = self {
+            // UNTESTED: Keep the optimizer-resistant wipe so freed allocations do not retain key bytes.
+            // Check that every owned emulated key buffer still reaches this wipe when changing ownership.
+            key.zeroize();
+        }
+    }
+}
+
+#[cfg(feature = "scard")]
+impl fmt::Debug for SmartCardIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SmartCardIdentity")
+            .field("certificate_len", &self.certificate.len())
+            .field("reader_name", &self.reader_name)
+            .field("container_name", &self.container_name)
+            .field("csp_name", &self.csp_name)
+            .field("key", &self.key)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub enum Credentials {
     UsernamePassword {
         /// An empty username suppresses the X.224 `mstshash` cookie.
         username: String,
+        /// INVARIANT: `Debug` output redacts this field.
         password: String,
     },
     #[cfg(feature = "scard")]
     SmartCard {
+        /// INVARIANT: `Debug` output redacts this field.
         pin: String,
         config: Option<SmartCardIdentity>,
     },
+    // ironrdp-client 0.2 matches this variant unconditionally. Keep it
+    // impossible to construct when the SSPI card backend is not compiled.
+    #[cfg(not(feature = "scard"))]
+    SmartCard {
+        config: Option<core::convert::Infallible>,
+        disabled: core::convert::Infallible,
+    },
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UsernamePassword { username, .. } => f
+                .debug_struct("Credentials::UsernamePassword")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+            Self::SmartCard { config, .. } => f
+                .debug_struct("Credentials::SmartCard")
+                .field("pin", &"<redacted>")
+                .field("config", config)
+                .finish(),
+        }
+    }
 }
 
 impl Credentials {
@@ -136,7 +230,6 @@ impl Credentials {
         match self {
             Self::UsernamePassword { username, .. } if !username.is_empty() => Some(username),
             Self::UsernamePassword { .. } => None,
-            #[cfg(feature = "scard")]
             Self::SmartCard { .. } => None, // Username is ultimately provided by the smart card certificate.
         }
     }
@@ -146,8 +239,24 @@ impl Credentials {
             Self::UsernamePassword { password, .. } => password,
             #[cfg(feature = "scard")]
             Self::SmartCard { pin, .. } => pin,
+            #[cfg(not(feature = "scard"))]
+            Self::SmartCard { disabled, .. } => match *disabled {},
         }
     }
+}
+
+/// Where the server plays audio, as in the `audiomode` `.rdp` property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioPlaybackMode {
+    /// Redirect audio to the client (`audiomode:i:0`).
+    #[default]
+    Client,
+    /// Leave audio playing on the server console (`audiomode:i:1`).
+    ///
+    /// Sets `INFO_REMOTECONSOLEAUDIO` together with `INFO_NOAUDIOPLAYBACK`.
+    Server,
+    /// Do not play audio anywhere (`audiomode:i:2`). Sets `INFO_NOAUDIOPLAYBACK`.
+    Disabled,
 }
 
 #[derive(Debug, Clone)]
@@ -187,7 +296,7 @@ pub struct Config {
     /// Whether the client sends relative mouse input ([MS-RDPBCGR] 2.2.8.1.2.2.7).
     ///
     /// This sets `RNS_UD_CS_RELATIVE_MOUSE_INPUT` in the `earlyCapabilityFlags` of the
-    /// [`TS_UD_CS_CORE`](gcc::ClientCoreOptionalData) structure and advertises RDP 10.12
+    /// [`TS_UD_CS_CORE`](gcc::ClientCoreOptionalData) structure and advertises at least RDP 10.12
     /// (`0x00080011`), the lowest version for which servers honor relative mouse support.
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
@@ -298,10 +407,20 @@ pub struct Config {
     pub autologon: bool,
     /// If true, local audio playback is enabled and `INFO_NOAUDIOPLAYBACK` is left clear
     /// in the [`ClientInfoPdu`](ironrdp_pdu::rdp::ClientInfoPdu).
+    ///
+    /// Ignored when [`audio_playback_mode`](Self::audio_playback_mode) is set.
+    #[deprecated(
+        since = "0.13.0",
+        note = "set `audio_playback_mode`, which can also express playing on the server"
+    )]
     pub enable_audio_playback: bool,
     /// If true, client microphone capture is enabled and `INFO_AUDIOCAPTURE` is set
     /// in the [`ClientInfoPdu`](ironrdp_pdu::rdp::ClientInfoPdu).
     pub enable_audio_capture: bool,
+    /// Where audio playback goes. When set, this takes precedence over the legacy `enable_audio_playback`.
+    ///
+    /// `None` derives the mode from `enable_audio_playback`.
+    pub audio_playback_mode: Option<AudioPlaybackMode>,
     pub performance_flags: PerformanceFlags,
 
     pub license_cache: Option<Arc<dyn LicenseCache>>,
@@ -349,11 +468,43 @@ pub struct Config {
     /// The default is `false`, so EGFX is not advertised.
     ///
     /// [\[MS-RDPBCGR\] 2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
-    /// [\[MS-RDPEGFX\] 1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+    /// [\[MS-RDPEGFX\] 1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f75a7d5c-141d-4bbc-8b27-3299378f8ac6
     /// [`DvcClientProcessor`]: https://docs.rs/ironrdp-dvc/latest/ironrdp_dvc/trait.DvcClientProcessor.html
     /// [`DrdynvcClient::with_dynamic_channel`]: https://docs.rs/ironrdp-dvc/latest/ironrdp_dvc/struct.DrdynvcClient.html#method.with_dynamic_channel
     /// [`GraphicsPipelineClient`]: https://docs.rs/ironrdp-egfx/latest/ironrdp_egfx/client/struct.GraphicsPipelineClient.html
     pub support_dyn_vc_gfx_protocol: bool,
+    /// The RDP version the client announces in the `version` field of [`TS_UD_CS_CORE`](gcc::ClientCoreData).
+    ///
+    /// Servers gate some features on it.
+    /// Per [\[MS-RDPBCGR\] 2.2.7.1.6], a server may only take relative mouse events
+    /// (`INPUT_FLAG_MOUSE_RELATIVE`) from a client announcing RDP 10.12 (0x00080011) or later.
+    ///
+    /// [`RdpVersion::V5_PLUS`](gcc::RdpVersion::V5_PLUS) keeps the previous behavior.
+    /// When [`relative_mouse_input`](Self::relative_mouse_input) is enabled, the announced version is
+    /// raised to at least [`RdpVersion::V10_12`](gcc::RdpVersion::V10_12).
+    ///
+    /// Use [`RdpVersion::V5_PLUS`](gcc::RdpVersion::V5_PLUS) or later: the connector always sends the optional
+    /// core data fields (`postBeta2ColorDepth` onward), which RDP 4.0 clients never sent, so announcing
+    /// [`RdpVersion::V4`](gcc::RdpVersion::V4) would describe a client that couldn't have sent this block.
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.7.1.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/b3bc76ae-9ee5-454f-b197-ede845ca69cc
+    pub rdp_version: gcc::RdpVersion,
+}
+
+impl Config {
+    /// The effective audio playback mode, falling back to `enable_audio_playback` when unset.
+    #[must_use]
+    #[expect(
+        deprecated,
+        reason = "the legacy field still drives the mode when `audio_playback_mode` is unset"
+    )]
+    pub fn audio_playback_mode(&self) -> AudioPlaybackMode {
+        self.audio_playback_mode.unwrap_or(if self.enable_audio_playback {
+            AudioPlaybackMode::Client
+        } else {
+            AudioPlaybackMode::Disabled
+        })
+    }
 }
 
 ironrdp_core::assert_impl!(Config: Send, Sync);
@@ -477,6 +628,8 @@ pub enum ConnectorErrorKind {
     Decode(ironrdp_core::DecodeError),
     Credssp(sspi::Error),
     EntraAuth(u32),
+    /// The server refused the RDSTLS authentication of a redirected connection.
+    Rdstls(ironrdp_pdu::rdp::rdstls::RdstlsResultCode),
     Reason(String),
     AccessDenied,
     General,
@@ -491,6 +644,7 @@ impl fmt::Display for ConnectorErrorKind {
             ConnectorErrorKind::Decode(_) => write!(f, "decode error"),
             ConnectorErrorKind::Credssp(_) => write!(f, "CredSSP"),
             ConnectorErrorKind::EntraAuth(code) => write!(f, "Entra authentication failed (HRESULT 0x{code:08x})"),
+            ConnectorErrorKind::Rdstls(code) => write!(f, "RDSTLS authentication failed ({code})"),
             ConnectorErrorKind::Reason(description) => write!(f, "reason: {description}"),
             ConnectorErrorKind::AccessDenied => write!(f, "access denied"),
             ConnectorErrorKind::General => write!(f, "general error"),
@@ -507,6 +661,7 @@ impl core::error::Error for ConnectorErrorKind {
             ConnectorErrorKind::Decode(e) => Some(e),
             ConnectorErrorKind::Credssp(e) => Some(e),
             ConnectorErrorKind::EntraAuth(_) => None,
+            ConnectorErrorKind::Rdstls(_) => None,
             ConnectorErrorKind::Reason(_) => None,
             ConnectorErrorKind::AccessDenied => None,
             ConnectorErrorKind::Custom => None,

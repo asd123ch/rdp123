@@ -4,12 +4,14 @@ use alloc::vec::Vec;
 use core::any::TypeId;
 use core::fmt;
 
-use ironrdp_core::{Decode as _, DecodeResult, ReadCursor, impl_as_any, invalid_field_err};
+use ironrdp_core::{Decode as _, DecodeResult, Encode as _, ReadCursor, impl_as_any, invalid_field_err};
 use ironrdp_pdu::{self as pdu, PduError, decode_err, encode_err, pdu_other_err};
-use ironrdp_svc::{ChannelFlags, CompressionCondition, SvcMessage, SvcProcessor, SvcServerProcessor};
+use ironrdp_svc::{
+    ChannelFlags, CompressionCondition, MAX_CHANNEL_CHUNK_LENGTH, SvcMessage, SvcProcessor, SvcServerProcessor,
+};
 use pdu::PduResult;
 use pdu::gcc::ChannelName;
-use tracing::debug;
+use tracing::{debug, trace};
 
 use crate::pdu::{
     CapabilitiesRequestPdu, CapsVersion, ClosePdu, CreateRequestPdu, CreationStatus, DrdynvcClientPdu,
@@ -17,7 +19,10 @@ use crate::pdu::{
 };
 use crate::{CompleteData, DvcProcessor, DynamicChannelMut, DynamicChannelRef, encode_dvc_messages};
 
-pub trait DvcServerProcessor: DvcProcessor {}
+pub trait DvcServerProcessor: DvcProcessor {
+    /// Invoked when the client declines a server-initiated `Create Request` PDU.
+    fn creation_failed(&mut self, _channel_id: u32, _status: CreationStatus) {}
+}
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum ChannelState {
@@ -36,10 +41,24 @@ enum SoftSyncState {
     },
 }
 
+/// How many data PDUs a channel keeps from the client before its `Create Response`.
+const MAX_EARLY_DATA_PDUS: usize = 64;
+
+/// How many bytes of data PDUs, as encoded, a channel keeps from the client before its
+/// `Create Response`: as many PDUs as [`MAX_EARLY_DATA_PDUS`], each filling a static channel chunk.
+/// A decoded data PDU is not otherwise bounded, since the DRDYNVC channel may have no limit.
+const MAX_EARLY_DATA_SIZE: usize = MAX_EARLY_DATA_PDUS * MAX_CHANNEL_CHUNK_LENGTH;
+
 struct DynamicChannel {
     state: ChannelState,
     processor: Box<dyn DvcServerProcessor>,
     complete_data: CompleteData,
+    /// Data the client sent before answering the `Create Request`, delivered once the channel
+    /// opens: the Windows client lets a listener write as soon as it accepts the channel, ahead of
+    /// the `Create Response`.
+    early_data: Vec<crate::pdu::DrdynvcDataPdu>,
+    /// Encoded size of `early_data`.
+    early_data_size: usize,
     channel_id: u32,
 }
 
@@ -53,6 +72,7 @@ impl Drop for DynamicChannel {
 
 struct DynamicChannelAllocator {
     dynamic_channels: BTreeMap<u32, DynamicChannel>,
+    /// INVARIANT: Issued channel IDs are below this counter and are never reused.
     next_channel_id: u32,
 }
 
@@ -96,14 +116,11 @@ impl DynamicChannelAllocator {
         T: DvcServerProcessor + 'static,
     {
         let channel_id = self.reserve_channel();
-        self.insert_channel_with_id(processor, state, channel_id);
+        self.insert_channel_with_id(Box::new(processor), state, channel_id);
         channel_id
     }
 
-    fn insert_channel_with_id<T>(&mut self, processor: T, state: ChannelState, channel_id: u32)
-    where
-        T: DvcServerProcessor + 'static,
-    {
+    fn insert_channel_with_id(&mut self, processor: Box<dyn DvcServerProcessor>, state: ChannelState, channel_id: u32) {
         self.dynamic_channels
             .insert(channel_id, DynamicChannel::new(processor, channel_id, state));
     }
@@ -119,17 +136,22 @@ impl DynamicChannelAllocator {
     fn remove(&mut self, channel_id: u32) -> Option<DynamicChannel> {
         self.dynamic_channels.remove(&channel_id)
     }
+
+    fn is_retired(&self, channel_id: u32) -> bool {
+        // Any ID below `next_channel_id` was issued and is never reused, so a missing entry is retired.
+        channel_id < self.next_channel_id && !self.dynamic_channels.contains_key(&channel_id)
+    }
 }
 
 impl DynamicChannel {
-    fn new<T>(processor: T, channel_id: u32, state: ChannelState) -> Self
-    where
-        T: DvcServerProcessor + 'static,
-    {
+    fn new(processor: Box<dyn DvcServerProcessor>, channel_id: u32, state: ChannelState) -> Self {
         Self {
             state,
-            processor: Box::new(processor),
-            complete_data: CompleteData::new(),
+            processor,
+            // `DrdynvcServer::process_data` enforces `max_message_size` so oversized data closes only this channel.
+            complete_data: CompleteData::new(None),
+            early_data: Vec::new(),
+            early_data_size: 0,
             channel_id,
         }
     }
@@ -143,10 +165,13 @@ impl DynamicChannel {
 /// It adds support for dynamic virtual channels (DVC).
 pub struct DrdynvcServer {
     dynamic_channels: DynamicChannelAllocator,
+    ready: bool,
     type_id_to_channel_id: BTreeMap<TypeId, u32>,
     soft_sync_state: SoftSyncState,
     outgoing_tunnel_channels: BTreeMap<u32, SoftSyncTunnelType>,
     incoming_tunnel_channels: BTreeMap<u32, SoftSyncTunnelType>,
+    /// The message limit of a channel whose processor sets none.
+    max_message_size: Option<usize>,
 }
 
 impl fmt::Debug for DrdynvcServer {
@@ -170,11 +195,25 @@ impl DrdynvcServer {
     pub fn new() -> Self {
         Self {
             dynamic_channels: DynamicChannelAllocator::new(),
+            ready: false,
             type_id_to_channel_id: BTreeMap::new(),
             soft_sync_state: SoftSyncState::Idle,
             outgoing_tunnel_channels: BTreeMap::new(),
             incoming_tunnel_channels: BTreeMap::new(),
+            max_message_size: None,
         }
+    }
+
+    /// Bounds the messages of each dynamic channel whose processor sets no limit of its own.
+    ///
+    /// A message larger than `max_message_size` closes its channel, as [`DvcProcessor::max_message_size`] does for one
+    /// channel; a declared length over it does so before any fragment is kept.
+    /// The DRDYNVC static channel is bounded at the limit plus [`MAX_CHANNEL_CHUNK_LENGTH`] in place of a static
+    /// channel set's limit, which admits every PDU a conforming client sends.
+    #[must_use]
+    pub fn with_max_message_size(mut self, max_message_size: usize) -> Self {
+        self.max_message_size = Some(max_message_size);
+        self
     }
 
     pub fn get_channel_id_by_type<T>(&self) -> Option<u32>
@@ -190,6 +229,20 @@ impl DrdynvcServer {
         self.dynamic_channels
             .get(channel_id)
             .is_some_and(|c| c.state == ChannelState::Opened)
+    }
+
+    /// Returns whether the client has answered DRDYNVC capability negotiation.
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    fn ensure_ready(&self) -> PduResult<()> {
+        if !self.is_ready() {
+            return Err(pdu_other_err!(
+                "cannot create dynamic channel before DRDYNVC capability negotiation completes"
+            ));
+        }
+        Ok(())
     }
 
     /// Registers a dynamic channel with the server.
@@ -241,6 +294,8 @@ impl DrdynvcServer {
 
     /// Creates a new DVC, returns CreateRequest PDU to send to client.
     ///
+    /// Returns an error until the client answers DRDYNVC capability negotiation (see [`Self::is_ready`]).
+    ///
     /// # Panics
     ///
     /// Panics if the number of registered dynamic channels reaches `u32::MAX`.
@@ -248,14 +303,31 @@ impl DrdynvcServer {
     where
         T: DvcServerProcessor + 'static,
     {
+        self.create_channel_boxed_with(Box::new(|_| Box::new(channel)))
+    }
+
+    /// Creates a runtime-selected DVC using its reserved ID.
+    ///
+    /// Returns an error until the client answers DRDYNVC capability negotiation (see [`Self::is_ready`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of registered dynamic channels reaches `u32::MAX`.
+    pub fn create_channel_boxed_with(
+        &mut self,
+        build: Box<dyn FnOnce(u32) -> Box<dyn DvcServerProcessor> + Send>,
+    ) -> PduResult<SvcMessage> {
+        self.ensure_ready()?;
         let channel_id = self.dynamic_channels.reserve_channel();
-        self.create_channel_with_id(channel, channel_id)
+        self.create_channel_with_id(build(channel_id), channel_id)
     }
 
     /// Creates a new DVC using a processor built with its assigned channel ID.
     ///
     /// The next channel ID is reserved and passed to `build`, allowing the
     /// processor or one of its dependencies to use the ID during construction.
+    ///
+    /// Returns an error until the client answers DRDYNVC capability negotiation (see [`Self::is_ready`]).
     ///
     /// # Panics
     ///
@@ -266,15 +338,18 @@ impl DrdynvcServer {
         E: From<PduError>,
         F: FnOnce(u32) -> Result<T, E>,
     {
+        self.ensure_ready().map_err(E::from)?;
         let channel_id = self.dynamic_channels.reserve_channel();
         let channel = build(channel_id)?;
-        self.create_channel_with_id(channel, channel_id).map_err(E::from)
+        self.create_channel_with_id(Box::new(channel), channel_id)
+            .map_err(E::from)
     }
 
-    fn create_channel_with_id<T>(&mut self, channel: T, channel_id: u32) -> PduResult<SvcMessage>
-    where
-        T: DvcServerProcessor + 'static,
-    {
+    fn create_channel_with_id(
+        &mut self,
+        channel: Box<dyn DvcServerProcessor>,
+        channel_id: u32,
+    ) -> PduResult<SvcMessage> {
         let channel_name = channel.channel_name().into();
         let req = DrdynvcServerPdu::Create(CreateRequestPdu::new(channel_id, channel_name));
         let svc_msg = as_svc_msg_with_flag(req)?;
@@ -297,9 +372,12 @@ impl DrdynvcServer {
     }
 
     pub fn close_channel(&mut self, channel_id: u32) -> Option<SvcMessage> {
-        self.remove_by_channel_id(channel_id)?;
+        let channel = self.remove_by_channel_id(channel_id)?;
         self.outgoing_tunnel_channels.remove(&channel_id);
         self.incoming_tunnel_channels.remove(&channel_id);
+        if matches!(channel.state, ChannelState::Pending | ChannelState::CreationFailed(_)) {
+            return None;
+        }
         Some(
             SvcMessage::from(DrdynvcServerPdu::Close(ClosePdu::new(channel_id)))
                 .with_flags(ChannelFlags::SHOW_PROTOCOL),
@@ -396,15 +474,54 @@ impl DrdynvcServer {
         self.process_data(data)
     }
 
+    fn close_for_message_limit(&mut self, channel_id: u32, size: usize) -> Vec<SvcMessage> {
+        debug!(
+            channel_id,
+            size, "Closing dynamic channel because its message limit was exceeded"
+        );
+        self.close_channel(channel_id).into_iter().collect()
+    }
+
     fn process_data(&mut self, data: crate::pdu::DrdynvcDataPdu) -> PduResult<Vec<SvcMessage>> {
         let channel_id = data.channel_id();
+        // Data already sent by the peer can arrive after a server-initiated close.
+        if self.dynamic_channels.is_retired(channel_id) {
+            trace!(channel_id, "Discarding data for a closed dynamic channel");
+            return Ok(Vec::new());
+        }
+        let server_max_message_size = self.max_message_size;
         let c = self.channel_by_id(channel_id).map_err(|e| decode_err!(e))?;
+        if c.state == ChannelState::Creation {
+            let size = c.early_data_size.saturating_add(data.size());
+            if c.early_data.len() == MAX_EARLY_DATA_PDUS || size > MAX_EARLY_DATA_SIZE {
+                return Err(pdu_other_err!("too much data before the Create Response"));
+            }
+            trace!(channel_id, "Keeping data sent before the Create Response");
+            c.early_data.push(data);
+            c.early_data_size = size;
+            return Ok(Vec::new());
+        }
         if c.state != ChannelState::Opened {
             debug!(?channel_id, ?c.state, "Invalid channel state");
             return Err(pdu_other_err!("invalid channel state"));
         }
+        let max_message_size = c.processor.max_message_size().or(server_max_message_size);
+        let declared_length = match &data {
+            crate::pdu::DrdynvcDataPdu::DataFirst(first) => Some(first.length()),
+            crate::pdu::DrdynvcDataPdu::DataFirstCompressed(first) => Some(first.length()),
+            crate::pdu::DrdynvcDataPdu::Data(_) | crate::pdu::DrdynvcDataPdu::DataCompressed(_) => None,
+        };
+        if let (Some(max_message_size), Some(length)) = (max_message_size, declared_length) {
+            let size = usize::try_from(length).unwrap_or(usize::MAX);
+            if max_message_size < size {
+                return Ok(self.close_for_message_limit(channel_id, size));
+            }
+        }
         let mut resp = Vec::new();
         if let Some(complete) = c.complete_data.process_data(data).map_err(|e| decode_err!(e))? {
+            if max_message_size.is_some_and(|max_message_size| max_message_size < complete.len()) {
+                return Ok(self.close_for_message_limit(channel_id, complete.len()));
+            }
             let msg = c.processor.process(channel_id, &complete)?;
             resp.extend(encode_dvc_messages(channel_id, msg, ChannelFlags::SHOW_PROTOCOL).map_err(|e| encode_err!(e))?);
         }
@@ -467,6 +584,24 @@ impl SvcProcessor for DrdynvcServer {
         CompressionCondition::WhenRdpDataIsCompressed
     }
 
+    /// With a dynamic channel limit, bounds the DRDYNVC static channel at that limit plus
+    /// [`MAX_CHANNEL_CHUNK_LENGTH`], in place of a static channel set's limit.
+    ///
+    /// A conforming client sends each DRDYNVC PDU as one static channel message of at most 1,600 bytes
+    /// ([2.2.3.1] DVC Data First PDU (`DYNVC_DATA_FIRST`), [2.2.3.2] DVC Data PDU (`DYNVC_DATA`)), which this limit
+    /// admits for any dynamic channel limit.
+    /// The room above the dynamic channel limit, the largest static channel chunk, lets a message sent unfragmented,
+    /// against the specification, reach [`Self::process`] and close only its channel, as it does for a client that
+    /// fragments its messages at that chunk length instead of at 1,600 bytes.
+    /// Without a dynamic channel limit, a static channel set's limit applies.
+    ///
+    /// [2.2.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/69377767-56a6-4ab8-996b-7758676e9261
+    /// [2.2.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/15b59886-db44-47f1-8da3-47c8fcd82803
+    fn max_message_size(&self) -> Option<usize> {
+        self.max_message_size
+            .map(|max_message_size| max_message_size.saturating_add(MAX_CHANNEL_CHUNK_LENGTH))
+    }
+
     fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
         let cap = CapabilitiesRequestPdu::new(CapsVersion::V2, None);
         let req = DrdynvcServerPdu::Capabilities(cap);
@@ -481,6 +616,7 @@ impl SvcProcessor for DrdynvcServer {
         match pdu {
             DrdynvcClientPdu::Capabilities(caps_resp) => {
                 debug!("Got DVC Capabilities Response PDU: {caps_resp:?}");
+                self.ready = true;
                 for (id, c) in &mut self.dynamic_channels {
                     if c.state != ChannelState::Pending {
                         continue;
@@ -493,6 +629,13 @@ impl SvcProcessor for DrdynvcServer {
             DrdynvcClientPdu::Create(create_resp) => {
                 debug!("Got DVC Create Response PDU: {create_resp:?}");
                 let id = create_resp.channel_id();
+                if self.dynamic_channels.is_retired(id) {
+                    trace!(
+                        channel_id = id,
+                        "Discarding response to cancelled dynamic channel creation"
+                    );
+                    return Ok(resp);
+                }
                 let c = self.channel_by_id(id).map_err(|e| decode_err!(e))?;
                 if c.state != ChannelState::Creation {
                     return Err(pdu_other_err!("invalid channel state"));
@@ -505,11 +648,19 @@ impl SvcProcessor for DrdynvcServer {
                     // declined on every connect, not a fault.
                     debug!(channel_id = ?id, %name, ?status, "DVC channel creation declined by client");
                     c.state = ChannelState::CreationFailed(status.into());
+                    c.early_data.clear();
+                    c.early_data_size = 0;
+                    c.processor.creation_failed(id, status);
                     return Ok(resp);
                 }
                 c.state = ChannelState::Opened;
                 let msg = c.processor.start(create_resp.channel_id())?;
+                let early_data = core::mem::take(&mut c.early_data);
+                c.early_data_size = 0;
                 resp.extend(encode_dvc_messages(id, msg, ChannelFlags::SHOW_PROTOCOL).map_err(|e| encode_err!(e))?);
+                for data in early_data {
+                    resp.extend(self.process_data(data)?);
+                }
             }
             DrdynvcClientPdu::Close(close) => {
                 debug!("Got DVC Close PDU: {close:?}");

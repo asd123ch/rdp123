@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.94"
 name = "ironrdp-connector"
-version = "0.12.0"
+version = "0.13.0"
 authors = [
     "Devolutions Inc. <infos@devolutions.net>",
     "Teleport <goteleport.com>",
@@ -40,10 +40,17 @@ repository = "https://github.com/Devolutions/IronRDP"
 resolver = "2"
 
 [features]
+__test = []
 default = []
+scard = ["dep:picky", "dep:zeroize", "sspi/scard"]
 qoi = ["ironrdp-pdu/qoi"]
 qoiz = ["ironrdp-pdu/qoiz"]
-scard = ["dep:picky", "dep:picky-asn1-der", "dep:picky-asn1-x509", "sspi/scard"]
+remote-guard = [
+    "dep:ironrdp-dvc",
+    "dep:ironrdp-rdpear",
+    "dep:secrecy",
+    "sspi/dns_resolver",
+]
 
 [lib]
 name = "ironrdp_connector"
@@ -54,6 +61,10 @@ doctest = false
 [dependencies.ironrdp-core]
 version = "0.3"
 
+[dependencies.ironrdp-dvc]
+version = "0.10"
+optional = true
+
 [dependencies.ironrdp-error]
 version = "0.2"
 
@@ -61,30 +72,39 @@ version = "0.2"
 version = "0.11"
 features = ["std"]
 
+[dependencies.ironrdp-rdpear]
+version = "0.1"
+optional = true
+
 [dependencies.ironrdp-svc]
 version = "0.10"
 
 [dependencies.picky]
-version = "=7.0.0-rc.26"
 optional = true
+version = "=7.0.0-rc.31"
 
 [dependencies.picky-asn1-der]
 version = "0.5"
-optional = true
 
 [dependencies.picky-asn1-x509]
-version = "0.15"
-optional = true
+version = "0.16"
+
+[dependencies.picky-krb]
+version = "0.13"
 
 [dependencies.rand]
 version = "0.9"
 features = ["std"]
 
+[dependencies.secrecy]
+version = "0.10"
+optional = true
+
 [dependencies.serde_json]
 version = "1"
 
 [dependencies.sspi]
-version = "0.23.1"
+version = "0.24"
 
 [dependencies.tracing]
 version = "0.1"
@@ -92,6 +112,10 @@ features = ["log"]
 
 [dependencies.url]
 version = "2.5"
+
+[dependencies.zeroize]
+optional = true
+version = "1"
 
 [lints.clippy]
 alloc_instead_of_core = "warn"

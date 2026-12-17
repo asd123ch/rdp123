@@ -66,6 +66,7 @@ use crate::keymap;
 use crate::profile::{AudioMode, AuthenticationMode, ClipboardMode, GraphicsMode};
 use crate::rdsaad::RdsAadClient;
 
+mod azure;
 mod gateway;
 pub use gateway::GatewayConfig;
 
@@ -1248,6 +1249,7 @@ pub enum SessionEvent {
 /// Everything needed to open a connection. The password is held only for the
 /// duration of the connect; callers should source it from the Keychain.
 pub struct SessionConfig {
+    pub avd: Option<Box<crate::avd::Launch>>,
     pub host: String,
     pub port: u16,
     pub gateway: Option<GatewayConfig>,
@@ -1669,6 +1671,25 @@ async fn run(
     pending: Arc<PendingCommands>,
     mut event_cb: EventCb,
 ) {
+    if let Some(launch) = config.avd.take() {
+        ensure_crypto_provider();
+        let result = cancel_on_shutdown(
+            &pending,
+            azure::run(
+                *launch,
+                &config,
+                &framebuffer,
+                command_rx,
+                &pending,
+                &event_cb,
+            ),
+        )
+        .await;
+        if let Some(Err(error)) = result {
+            event_cb(SessionEvent::Error(error.to_string()));
+        }
+        return;
+    }
     if let Err(error) = config.authentication.validate_username(&config.username) {
         event_cb(SessionEvent::Error(error.to_string()));
         return;
@@ -3085,6 +3106,10 @@ async fn drain_outputs(
             // Server-initiated pointer warps are not applied to the local
             // mouse; the multitransport/autodetect paths are unused.
             ActiveStageOutput::PointerPosition { .. }
+            | ActiveStageOutput::KeyboardIndicators(_)
+            | ActiveStageOutput::KeyboardImeStatus(_)
+            | ActiveStageOutput::PlaySound(_)
+            | ActiveStageOutput::ServerStatus(_)
             | ActiveStageOutput::MultitransportRequest(_)
             | ActiveStageOutput::AutoDetect(_)
             | ActiveStageOutput::MonitorLayout(_)
@@ -3396,7 +3421,11 @@ fn build_connector(
     audio_active: bool,
     client_addr: std::net::SocketAddr,
 ) -> ClientConnector {
-    let connector = ClientConnector::new(build_config(config, audio_active), client_addr);
+    let mut connector = ClientConnector::new(build_config(config, audio_active), client_addr);
+    // This limits each message, not the size of a file transferred in ranges.
+    connector
+        .static_channels
+        .set_max_message_size(64 * 1024 * 1024);
     if config.authentication == AuthenticationMode::EntraWeb {
         connector.with_entra_auth()
     } else {
@@ -3405,12 +3434,16 @@ fn build_connector(
 }
 
 fn build_config(config: &SessionConfig, audio_active: bool) -> Config {
+    use ironrdp_connector::AudioPlaybackMode;
     let bitmap = Some(BitmapConfig {
+        drawing_orders: false,
         lossy_compression: true,
         color_depth: config.color_depth,
         codecs: client_codecs_capabilities(&[]).expect("default codecs"),
     });
-    Config {
+    #[allow(deprecated)] // IronRDP still requires the legacy audio field in Config.
+    let connector_config = Config {
+        rdp_version: ironrdp_pdu::gcc::RdpVersion::V5_PLUS,
         desktop_size: DesktopSize {
             width: config.width,
             height: config.height,
@@ -3449,15 +3482,12 @@ fn build_config(config: &SessionConfig, audio_active: bool) -> Config {
         hardware_id: None,
         request_data: None,
         autologon: false,
-        // ThisComputer: announced only when the local output is actually ready
-        // (false sets INFO_NOAUDIOPLAYBACK, telling the server to discard).
-        // RemoteComputer: don't suppress, but no redirection channel either —
-        // IronRDP does not expose INFO_REMOTECONSOLEAUDIO for true console audio.
-        enable_audio_playback: match config.audio {
-            AudioMode::ThisComputer => audio_active,
-            AudioMode::RemoteComputer => true,
-            AudioMode::Never => false,
-        },
+        enable_audio_playback: false,
+        audio_playback_mode: Some(match config.audio {
+            AudioMode::ThisComputer if audio_active => AudioPlaybackMode::Client,
+            AudioMode::RemoteComputer => AudioPlaybackMode::Server,
+            AudioMode::ThisComputer | AudioMode::Never => AudioPlaybackMode::Disabled,
+        }),
         enable_audio_capture: false,
         support_dyn_vc_gfx_protocol: config.graphics == GraphicsMode::Egfx,
         // Ask the host to render text with ClearType/anti-aliasing; without this
@@ -3472,7 +3502,8 @@ fn build_config(config: &SessionConfig, audio_active: bool) -> Config {
         enable_server_pointer: true,
         pointer_software_rendering: false,
         multitransport_flags: None,
-    }
+    };
+    connector_config
 }
 
 fn fingerprint_hex(public_key: &[u8]) -> String {
@@ -4567,7 +4598,7 @@ mod tests {
                 .process(&ironrdp_core::encode_vec(&compressed).unwrap())
                 .unwrap_err();
             assert!(
-                format!("{error:?}").contains("128 MiB"),
+                format!("{error:?}").contains("compressed message exceeds configured maximum size"),
                 "reject size before decoding compressed data"
             );
         }
@@ -4747,9 +4778,20 @@ mod tests {
         );
     }
 
+    fn bounded_channel() -> StaticVirtualChannel {
+        let config = test_session_config(GraphicsMode::Classic, true);
+        let mut connector =
+            super::build_connector(&config, false, "127.0.0.1:3389".parse().unwrap());
+        connector.attach_static_channel(ironrdp_dvc::DrdynvcClient::new());
+        connector
+            .static_channels
+            .remove_by_type::<ironrdp_dvc::DrdynvcClient>()
+            .unwrap()
+    }
+
     #[test]
     fn svc_rejects_oversized_first_fragment_without_waiting_for_the_body() {
-        let mut channel = ironrdp_svc::StaticVirtualChannel::new(ironrdp_dvc::DrdynvcClient::new());
+        let mut channel = bounded_channel();
         let header = |len: u32| [len.to_le_bytes(), 1u32.to_le_bytes()].concat();
         assert!(channel.process(&header(64 * 1024 * 1024 + 1)).is_err());
         assert!(channel.process(&header(16 * 1024 * 1024 + 16)).is_ok());
@@ -4757,17 +4799,40 @@ mod tests {
 
     #[test]
     fn compressed_fragments_cannot_bypass_the_receive_limit() {
-        let mut channel = StaticVirtualChannel::new(ironrdp_dvc::DrdynvcClient::new());
-        let mut packet = [1u32.to_le_bytes(), 0x0020_0001u32.to_le_bytes()].concat();
+        let mut channel = bounded_channel();
+        let mut packet = [
+            (64u32 * 1024 * 1024).to_le_bytes(),
+            0x0020_0001u32.to_le_bytes(),
+        ]
+        .concat();
         packet.resize(8 + 16_000, 0);
         channel.process(&packet).unwrap();
         packet[4..8].copy_from_slice(&0x0020_0000u32.to_le_bytes());
         for _ in 1..(64 * 1024 * 1024 / 16_000) {
             channel.process(&packet).unwrap();
         }
-        assert!(channel.process(&packet).is_err());
+        let error = channel.process(&packet).unwrap_err();
+        assert!(format!("{error:?}").contains("exceeds configured maximum size"));
         // A new valid FIRST fragment is accepted after the rejected sequence.
         assert!(channel.process(&[4, 0, 0, 0, 1, 0, 0, 0, 0x50]).is_ok());
+    }
+
+    #[test]
+    fn audio_destination_matches_profile_and_device_availability() {
+        use ironrdp_connector::AudioPlaybackMode::{Client, Disabled, Server};
+        let mut config = test_session_config(GraphicsMode::Classic, true);
+        for (mode, active, expected) in [
+            (AudioMode::ThisComputer, true, Client),
+            (AudioMode::ThisComputer, false, Disabled),
+            (AudioMode::RemoteComputer, false, Server),
+            (AudioMode::Never, false, Disabled),
+        ] {
+            config.audio = mode;
+            assert_eq!(
+                super::build_config(&config, active).audio_playback_mode(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -4796,6 +4861,7 @@ mod tests {
 
     fn test_session_config(graphics: GraphicsMode, compression: bool) -> SessionConfig {
         SessionConfig {
+            avd: None,
             host: "example.test".to_string(),
             port: 3389,
             gateway: None,

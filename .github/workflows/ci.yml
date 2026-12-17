@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -48,7 +48,7 @@ jobs:
         with:
           path: ${{ runner.temp }}/cargo-audit
           key: cargo-audit-ubuntu-24.04-${{ runner.arch }}-${{ env.AUDIT_VERSION }}-v1
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         if: steps.audit-cache.outputs.cache-hit != 'true'
       - name: Install audit tool
         if: steps.audit-cache.outputs.cache-hit != 'true'
@@ -56,7 +56,7 @@ jobs:
       - name: Dependency audit
         # pin-utils is archived, not reported vulnerable; async-dnssd still requires it.
         # Remove this exception when the SSPI dependency chain no longer includes it.
-        run: '"$RUNNER_TEMP/cargo-audit/bin/cargo-audit" audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0441 -D warnings'
+        run: '"$RUNNER_TEMP/cargo-audit/bin/cargo-audit" audit --ignore RUSTSEC-2026-0441 -D warnings'
 
   # Keep the existing required check fail-closed when either job fails or is skipped.
   verify:

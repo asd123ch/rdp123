@@ -65,6 +65,22 @@ thread_local! {
     static DELEGATE: RefCell<Option<Retained<AppDelegate>>> = const { RefCell::new(None) };
 }
 
+pub fn current_settings() -> Option<Retained<SettingsController>> {
+    DELEGATE.with(|d| d.borrow().as_ref()?.ivars().borrow().settings.clone())
+}
+
+pub fn launch_desktop(launch: rdp123_core::avd::Launch) {
+    let Some(delegate) = DELEGATE.with(|d| d.borrow().clone()) else {
+        return;
+    };
+    let mut c = Connection::new(&launch.name, ConnectionKind::Rdp);
+    c.rdp.remember_size = false;
+    c.rdp.clipboard = rdp123_core::ClipboardMode::Disabled;
+    c.rdp.audio = rdp123_core::AudioMode::Never;
+    c.rdp.reconnect = false;
+    delegate.start_rdp(c, String::new(), None, false, Some(Box::new(launch)));
+}
+
 /// Deliver a session event to its window. Called on the main thread.
 pub fn deliver(window_id: u64, event: SessionEvent) {
     let delegate = DELEGATE.with(|d| d.borrow().clone());
@@ -212,7 +228,7 @@ define_class!(
             NSApplication::sharedApplication(self.mtm()).activate();
             if let Some((mut connection, password)) = ui::quick_connect(self.mtm()) {
                 connection.rdp.remember_size = false;
-                self.start_rdp(connection, password, None, true);
+                self.start_rdp(connection, password, None, true, None);
             }
         }
 
@@ -338,28 +354,46 @@ impl AppDelegate {
             menu.addItem(&empty);
         }
 
-        for (index, connection) in connections.iter().enumerate() {
-            let label = match connection.kind {
-                ConnectionKind::Rdp => connection.name.clone(),
-                ConnectionKind::Ssh => format!("{} (SSH)", connection.name),
+        for (group, indices) in crate::groups::sections(&connections, []) {
+            let submenu = if group.is_empty() {
+                None
+            } else {
+                let title = NSString::from_str(group);
+                let submenu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &title);
+                let item = NSMenuItem::new(mtm);
+                item.setTitle(&title);
+                item.setSubmenu(Some(&submenu));
+                menu.addItem(&item);
+                Some(submenu)
             };
-            let item = menu_item(mtm, &label, sel!(openConnection:), "");
-            item.setTag(index as isize);
-            if connection.kind == ConnectionKind::Rdp
-                && self
-                    .ivars()
-                    .borrow()
-                    .windows
-                    .values()
-                    .any(|w| !w.has_ended() && w.connection_id() == connection.id)
-            {
-                item.setState(NSControlStateValueOn);
+            let destination = submenu.as_deref().unwrap_or(menu);
+            for index in indices {
+                let connection = &connections[index];
+                let label = match connection.kind {
+                    ConnectionKind::Rdp => connection.name.clone(),
+                    ConnectionKind::Ssh => format!("{} (SSH)", connection.name),
+                };
+                let item = menu_item(mtm, &label, sel!(openConnection:), "");
+                item.setTag(index as isize);
+                if connection.kind == ConnectionKind::Rdp
+                    && self
+                        .ivars()
+                        .borrow()
+                        .windows
+                        .values()
+                        .any(|w| !w.has_ended() && w.connection_id() == connection.id)
+                {
+                    item.setState(NSControlStateValueOn);
+                }
+                let target: &AnyObject = self;
+                unsafe { item.setTarget(Some(target)) };
+                destination.addItem(&item);
             }
-            let target: &AnyObject = self;
-            unsafe { item.setTarget(Some(target)) };
-            menu.addItem(&item);
         }
 
+        if let Some(settings) = self.ivars().borrow().settings.as_ref() {
+            settings.add_workspace_menu(menu);
+        }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         let action = |title: &str, selector, tag| {
@@ -618,7 +652,7 @@ impl AppDelegate {
             None => None,
         };
 
-        self.start_rdp(connection, password, gateway, false);
+        self.start_rdp(connection, password, gateway, false, None);
     }
 
     fn start_rdp(
@@ -627,6 +661,7 @@ impl AppDelegate {
         password: String,
         gateway: Option<GatewayConfig>,
         quick: bool,
+        avd: Option<Box<rdp123_core::avd::Launch>>,
     ) {
         let mtm = self.mtm();
         let window_id = {
@@ -657,6 +692,7 @@ impl AppDelegate {
         let (width, height, scale) = controller.current_size();
         let opts = &connection.rdp;
         let config = SessionConfig {
+            avd,
             host: connection.host.clone(),
             gateway,
             port: connection.port,

@@ -1,6 +1,6 @@
 //! The Settings window: manage connections and global settings.
 //!
-//! Layout: a "Connections | Global | About" segmented control switches panes. The
+//! Layout: a segmented control switches panes. The
 //! Connection pane has the connection list plus a grouped editor; the Global
 //! pane has the shared SSH-terminal setting (entered once, used by every SSH
 //! connection).
@@ -13,8 +13,10 @@
 
 #![allow(clippy::too_many_arguments)]
 
+use crate::groups::{self, Row};
+mod workspaces;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
@@ -23,12 +25,13 @@ use objc2_app_kit::{
     NSAlert, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSBox,
     NSBoxType, NSButton, NSCellImagePosition, NSColor, NSControlStateValueOff,
     NSControlStateValueOn, NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo, NSFont,
-    NSImage, NSImageView, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardItem,
-    NSPasteboardTypeString, NSPasteboardWriting, NSPopUpButton, NSScrollView, NSSearchField,
-    NSSecureTextField, NSSegmentSwitchTracking, NSSegmentedControl, NSTableColumn, NSTableView,
-    NSTableViewDataSource, NSTableViewDelegate, NSTableViewDropOperation, NSTextAlignment,
-    NSTextField, NSTextFieldDelegate, NSUserInterfaceItemIdentification, NSView, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSImage, NSImageView, NSMenu, NSMenuDelegate, NSMenuItem, NSModalResponseOK, NSOpenPanel,
+    NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSPopUpButton,
+    NSScrollView, NSSearchField, NSSecureTextField, NSSegmentSwitchTracking, NSSegmentedControl,
+    NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableViewDropOperation, NSTextAlignment, NSTextField, NSTextFieldDelegate,
+    NSUserInterfaceItemIdentification, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -74,7 +77,7 @@ const W: f64 = 800.0;
 const H: f64 = 760.0;
 const CH: f64 = 716.0; // container height (below the segmented control)
 const SEG_H: f64 = 24.0;
-const FORM_H: f64 = 1040.0;
+const FORM_H: f64 = 1040.0 + PITCH;
 const EDIT_TOP: f64 = FORM_H - 32.0;
 const FORM_X: f64 = 16.0;
 const LABEL_W: f64 = 144.0;
@@ -152,35 +155,13 @@ fn drag_type() -> &'static NSString {
     objc2_foundation::ns_string!("ch.asd123.rdp123.profile-id")
 }
 
-fn move_profile(doc: &mut Document, id: &str, before: usize) -> Option<usize> {
-    if before > doc.connections.len() {
-        return None;
-    }
-    let from = doc.connections.iter().position(|c| c.id == id)?;
-    let to = before - usize::from(from < before);
-    let c = doc.connections.remove(from);
-    doc.connections.insert(to, c);
-    Some(to)
-}
-
-fn filtered_rows(doc: &Document, query: &str) -> Vec<usize> {
-    let q = query.trim().to_lowercase();
-    doc.connections
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| {
-            q.is_empty() || c.name.to_lowercase().contains(&q) || c.host.to_lowercase().contains(&q)
-        })
-        .map(|(i, _)| i)
-        .collect()
-}
-
 #[derive(Default)]
 pub struct SettingsIvars {
     store: RefCell<Option<ProfileStore>>,
     document: RefCell<Document>,
     search: RefCell<Option<Retained<NSSearchField>>>,
-    visible: RefCell<Vec<usize>>,
+    visible: RefCell<Vec<Row>>,
+    collapsed: RefCell<HashSet<String>>,
     draft: RefCell<Option<Connection>>,
     selected: Cell<isize>,
     loading: Cell<bool>,
@@ -196,6 +177,7 @@ pub struct SettingsIvars {
     connection_form: RefCell<Option<Retained<NSView>>>,
     global_pane: RefCell<Option<Retained<NSScrollView>>>,
     about_pane: RefCell<Option<Retained<NSScrollView>>>,
+    workspaces: std::cell::OnceCell<workspaces::Pane>,
     update_button: RefCell<Option<Retained<NSButton>>>,
     update_status: RefCell<Option<Retained<NSTextField>>>,
     save_button: Check,
@@ -209,6 +191,7 @@ pub struct SettingsIvars {
 
     // Common (RDP + SSH)
     name: Field,
+    group: Field,
     kind: Popup,
     host: Field,
     port: Field,
@@ -284,12 +267,7 @@ define_class!(
             _c: &NSTableColumn,
             row: NSInteger,
         ) -> Option<Retained<AnyObject>> {
-            let index = self.ivars().visible.borrow().get(row as usize).copied();
-            index.and_then(|i| self.connection(i)).map(|c| {
-                let label = match c.kind {
-                    ConnectionKind::Rdp => c.name.clone(),
-                    ConnectionKind::Ssh => format!("{} (SSH)", c.name),
-                };
+            self.row_label_text(row as usize).map(|label| {
                 let s = NSString::from_str(&label);
                 let any: &AnyObject = &s;
                 any.retain()
@@ -313,9 +291,12 @@ define_class!(
             row: NSInteger,
             op: NSTableViewDropOperation,
         ) -> NSDragOperation {
-            if self.can_move()
-                && op == NSTableViewDropOperation::Above
-                && (0..=self.ivars().visible.borrow().len() as isize).contains(&row)
+            let rows = self.ivars().visible.borrow();
+            let header = matches!(rows.get(row as usize), Some(Row::Header(_)));
+            let valid = (op == NSTableViewDropOperation::On && header)
+                || (op == NSTableViewDropOperation::Above && !(row == 0 && header)
+                    && (0..=rows.len() as isize).contains(&row));
+            if self.can_move() && valid
                 && info
                     .draggingSource()
                     .is_some_and(|source| std::ptr::eq(&*source, table as &AnyObject))
@@ -361,7 +342,32 @@ define_class!(
 
     unsafe impl NSTextFieldDelegate for SettingsController {}
 
+    unsafe impl NSMenuDelegate for SettingsController {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn update_connection_menu(&self, menu: &NSMenu) {
+            if menu.numberOfItems() > 1 {
+                menu.removeItemAtIndex(1);
+            }
+            let iv = self.ivars();
+            let row = iv.table.borrow().as_ref().map_or(-1, |t| t.clickedRow());
+            if let Some(Row::Header(name)) = iv.visible.borrow().get(row as usize) {
+                let doc = iv.document.borrow();
+                if doc.groups.contains(name) && !doc.connections.iter().any(|c| c.group == *name) {
+                    let item = self.group_action(menu,"Delete Empty Group", sel!(deleteEmptyGroup:));
+                    unsafe { item.setRepresentedObject(Some(&NSString::from_str(name))) };
+                }
+            }
+        }
+    }
+
     unsafe impl NSTableViewDelegate for SettingsController {
+        #[unsafe(method(tableView:shouldSelectRow:))]
+        fn should_select_row(&self, _table: &NSTableView, row: NSInteger) -> bool {
+            let header = matches!(self.ivars().visible.borrow().get(row as usize), Some(Row::Header(_)));
+            !header || (self.query().is_empty() && NSApplication::sharedApplication(self.mtm())
+                .currentEvent().is_none_or(|event| event.r#type() != objc2_app_kit::NSEventType::KeyDown))
+        }
+
         #[unsafe(method(tableViewSelectionDidChange:))]
         fn selection_changed(&self, _n: &NSNotification) {
             self.handle_selection_change();
@@ -376,6 +382,39 @@ define_class!(
     }
 
     impl SettingsController {
+        #[unsafe(method(newGroup:))]
+        fn new_group(&self, _sender: &NSMenuItem) {
+            let mtm = self.mtm();
+            let alert = NSAlert::new(mtm);
+            alert.setMessageText(&NSString::from_str("New Group"));
+            alert.addButtonWithTitle(&NSString::from_str("Create"));
+            alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+            let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), rect(0., 0., 280., 24.));
+            field.setPlaceholderString(Some(&NSString::from_str("Group name")));
+            alert.setAccessoryView(Some(&field));
+            alert.window().setInitialFirstResponder(Some(&field));
+            while alert.runModal() == 1000 {
+                let name = field.stringValue().to_string();
+                let mut doc = self.ivars().document.borrow().clone();
+                if let Err(error) = doc.add_group(&name) {
+                    alert.setInformativeText(&NSString::from_str(&error.to_string()));
+                    continue;
+                }
+                self.save_groups(doc, name.trim());
+                break;
+            }
+        }
+
+        #[unsafe(method(deleteEmptyGroup:))]
+        fn delete_empty_group(&self, sender: &NSMenuItem) {
+            let Some(name) = sender.representedObject().and_then(|o| o.downcast::<NSString>().ok()) else { return };
+            let name = name.to_string();
+            let mut doc = self.ivars().document.borrow().clone();
+            if !doc.connections.iter().any(|c| c.group == name) && doc.groups.remove(&name) {
+                self.save_groups(doc, &name);
+            }
+        }
+
         #[unsafe(method(filterConnections:))]
         fn filter_connections(&self, _s: Option<&AnyObject>) {
             if self.ivars().dirty.get() {
@@ -405,6 +444,7 @@ define_class!(
             }
             *self.ivars().document.borrow_mut() = document;
             self.ivars().selected.set(-1);
+            self.ivars().collapsed.borrow_mut().remove("");
             self.clear_search();
             self.select_row(new_index);
             // Put the cursor straight into the name so typing replaces the stub.
@@ -455,6 +495,7 @@ define_class!(
             }
             *self.ivars().document.borrow_mut() = document;
             self.ivars().selected.set(-1);
+            self.ivars().collapsed.borrow_mut().remove(&original.group);
             self.clear_search();
             self.select_row(index as isize);
             if let (Some(window), Some(name)) = (
@@ -505,7 +546,7 @@ define_class!(
             self.ivars().dirty.set(false);
             self.clear_search();
             let len = self.ivars().document.borrow().connections.len() as isize;
-            self.select_row(if len == 0 { -1 } else { row.min(len - 1) });
+            self.select_visible(if len == 0 { -1 } else { row.min(len - 1) });
         }
 
         #[unsafe(method(saveConnection:))]
@@ -550,6 +591,12 @@ define_class!(
         #[unsafe(method(paneChanged:))]
         fn pane_changed(&self, _s: Option<&AnyObject>) {
             self.update_visibility();
+        }
+
+        #[unsafe(method(workspaceAction:))]
+        fn workspace_action(&self, sender: &AnyObject) {
+            let tag: isize = unsafe { msg_send![sender, tag] };
+            self.handle_workspace_action(tag);
         }
 
         #[unsafe(method(globalChanged:))]
@@ -650,12 +697,7 @@ impl SettingsController {
             seg.setSelectedSegment(0);
         }
         self.clear_search();
-        let first = if self.ivars().document.borrow().connections.is_empty() {
-            -1
-        } else {
-            0
-        };
-        self.select_row(first);
+        self.select_visible(-1);
         self.update_visibility();
         if let Some(w) = self.ivars().window.borrow().as_ref() {
             w.center();
@@ -687,6 +729,7 @@ impl SettingsController {
         let labels = NSArray::from_retained_slice(&[
             NSString::from_str("Connections"),
             NSString::from_str("Global"),
+            NSString::from_str("Workspaces"),
             NSString::from_str("About"),
         ]);
         let seg = unsafe {
@@ -698,7 +741,7 @@ impl SettingsController {
                 mtm,
             )
         };
-        seg.setFrame(rect((W - 360.0) / 2.0, H - 36.0, 360.0, SEG_H));
+        seg.setFrame(rect((W - 496.0) / 2.0, H - 36.0, 496.0, SEG_H));
         seg.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewMinXMargin
                 | NSAutoresizingMaskOptions::ViewMaxXMargin
@@ -755,6 +798,9 @@ impl SettingsController {
         content.addSubview(&conn_scroll);
         content.addSubview(&global_scroll);
         content.addSubview(&about_scroll);
+        self.ivars()
+            .workspaces
+            .get_or_init(|| self.build_workspaces(mtm, &content));
 
         *self.ivars().conn_pane.borrow_mut() = Some(conn_scroll);
         *self.ivars().global_pane.borrow_mut() = Some(global_scroll);
@@ -943,7 +989,7 @@ impl SettingsController {
     fn build_connection_pane(&self, mtm: MainThreadMarker, parent: &NSView) {
         let search =
             NSSearchField::initWithFrame(NSSearchField::alloc(mtm), rect(16., CH - 34., 190., 24.));
-        search.setPlaceholderString(Some(objc2_foundation::ns_string!("Name or host")));
+        search.setPlaceholderString(Some(objc2_foundation::ns_string!("Name, group or host")));
         search.setSendsSearchStringImmediately(true);
         unsafe {
             search.setTarget(Some(self.any()));
@@ -978,7 +1024,11 @@ impl SettingsController {
         )));
         column.setWidth(184.0);
         column.setEditable(false);
+        let menu = NSMenu::new(mtm);
+        self.group_action(&menu, "New Group…", sel!(newGroup:));
+        menu.setDelegate(Some(ProtocolObject::from_ref(self)));
         unsafe {
+            table.setMenu(Some(&menu));
             table.addTableColumn(&column);
             table.setHeaderView(None);
             table.setRowHeight(20.0);
@@ -1074,6 +1124,12 @@ impl SettingsController {
         let name = self.text_row_g(mtm, parent, &mut y, "Name:", &mut common);
         name.setPlaceholderString(Some(&NSString::from_str("Office PC")));
         *self.ivars().name.borrow_mut() = Some(name);
+        let group = self.text_row_g(mtm, parent, &mut y, "Group:", &mut common);
+        group.setPlaceholderString(Some(&NSString::from_str("Optional group name")));
+        group.setToolTip(Some(&NSString::from_str(
+            "Use the same name to group connections. Clear it to ungroup.",
+        )));
+        *self.ivars().group.borrow_mut() = Some(group);
         *self.ivars().kind.borrow_mut() = Some(self.popup_row_g(
             mtm,
             parent,
@@ -1704,6 +1760,39 @@ impl SettingsController {
             .unwrap_or(0)
     }
 
+    fn group_action(&self, menu: &NSMenu, label: &str, action: Sel) -> Retained<NSMenuItem> {
+        let item = NSMenuItem::new(self.mtm());
+        item.setTitle(&NSString::from_str(label));
+        unsafe {
+            item.setTarget(Some(self.any()));
+            item.setAction(Some(action));
+        }
+        menu.addItem(&item);
+        item
+    }
+
+    fn save_groups(&self, mut doc: Document, name: &str) {
+        if !self.save_document(&mut doc) {
+            return;
+        }
+        let iv = self.ivars();
+        *iv.document.borrow_mut() = doc;
+        iv.collapsed.borrow_mut().remove(name);
+        self.clear_search();
+        // Do not repopulate the editor: the selected profile may have unsaved changes.
+        self.restore_selection(iv.selected.get());
+        if let Some(table) = iv.table.borrow().as_ref() {
+            if let Some(row) = iv
+                .visible
+                .borrow()
+                .iter()
+                .position(|r| matches!(r, Row::Header(g) if g == name))
+            {
+                table.scrollRowToVisible(row as isize);
+            }
+        }
+    }
+
     fn save_document(&self, document: &mut Document) -> bool {
         let Some(store) = self.ivars().store.borrow().as_ref().cloned() else {
             ui::show_error(
@@ -1784,6 +1873,9 @@ impl SettingsController {
         let mut message = String::from(
             "Verify the host and clipboard settings before saving. Passwords are never imported. File signatures are not verified.",
         );
+        if imported.size_fallback {
+            message.push_str("\n\nThe desktop size is invalid or incomplete. Resolution was set to Fit to window.");
+        }
         if imported.connection.rdp.gateway.is_some() {
             message.push_str(
                 "\n\nVerify the RD Gateway and enter its username in the gateway section.",
@@ -1835,6 +1927,36 @@ impl SettingsController {
         self.mark_dirty();
     }
 
+    fn row_label_text(&self, row: usize) -> Option<String> {
+        let iv = self.ivars();
+        let rows = iv.visible.borrow();
+        let label = match rows.get(row)? {
+            Row::Header(group) => {
+                let folded = iv.collapsed.borrow().contains(group) && self.query().is_empty();
+                let arrow = if folded { "▶︎" } else { "▼︎" };
+                let title = if group.is_empty() { "Ungrouped" } else { group };
+                format!("{arrow}  {title}")
+            }
+            Row::Profile(i) => {
+                let doc = iv.document.borrow();
+                let draft = iv.draft.borrow();
+                let c = doc.connections.get(*i).or(draft.as_ref())?;
+                let indent = if matches!(rows.first(), Some(Row::Header(_))) {
+                    "    "
+                } else {
+                    ""
+                };
+                let suffix = if c.kind == ConnectionKind::Ssh {
+                    " (SSH)"
+                } else {
+                    ""
+                };
+                format!("{indent}{}{suffix}", c.name)
+            }
+        };
+        Some(label)
+    }
+
     fn perform_drop(
         &self,
         table: &NSTableView,
@@ -1852,12 +1974,22 @@ impl SettingsController {
             return false;
         };
         let mut doc = self.ivars().document.borrow().clone();
-        let Some(index) = move_profile(&mut doc, &id.to_string(), row as usize) else {
+        let Some(index) = groups::move_profile(
+            &mut doc.connections,
+            &id.to_string(),
+            &self.ivars().visible.borrow(),
+            row as usize,
+            op == NSTableViewDropOperation::On,
+        ) else {
             return false;
         };
         if !self.save_document(&mut doc) {
             return false;
         }
+        self.ivars()
+            .collapsed
+            .borrow_mut()
+            .remove(&doc.connections[index].group);
         *self.ivars().document.borrow_mut() = doc;
         self.reload_table();
         self.select_row(index as isize);
@@ -1873,7 +2005,8 @@ impl SettingsController {
         }
         let item = NSPasteboardItem::new();
         let doc = self.ivars().document.borrow();
-        let id = &doc.connections.get(row as usize)?.id;
+        let index = self.ivars().visible.borrow().get(row as usize)?.index()?;
+        let id = &doc.connections.get(index)?.id;
         item.setString_forType(&NSString::from_str(id), drag_type());
         Some(ProtocolObject::from_retained(item))
     }
@@ -1895,17 +2028,20 @@ impl SettingsController {
         self.reload_table();
     }
 
-    fn reload_table(&self) {
-        let iv = self.ivars();
-        let query = iv
+    fn query(&self) -> String {
+        self.ivars()
             .search
             .borrow()
             .as_ref()
-            .map(|s| s.stringValue().to_string())
-            .unwrap_or_default();
-        let mut rows = filtered_rows(&iv.document.borrow(), &query);
+            .map(|s| s.stringValue().to_string().trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    fn reload_table(&self) {
+        let iv = self.ivars();
+        let mut rows = groups::rows(&iv.document.borrow(), &self.query(), &iv.collapsed.borrow());
         if iv.draft.borrow().is_some() {
-            rows.push(iv.document.borrow().connections.len());
+            rows.push(Row::Profile(iv.document.borrow().connections.len()));
         }
         *iv.visible.borrow_mut() = rows;
         if let Some(t) = iv.table.borrow().as_ref() {
@@ -1926,10 +2062,10 @@ impl SettingsController {
 
     fn select_visible(&self, preferred: isize) {
         let rows = self.ivars().visible.borrow();
-        let row = if rows.contains(&(preferred as usize)) {
+        let row = if rows.contains(&Row::Profile(preferred as usize)) {
             preferred
         } else {
-            rows.first().map_or(-1, |i| *i as isize)
+            rows.iter().find_map(Row::index).map_or(-1, |i| i as isize)
         };
         drop(rows);
         self.select_row(row);
@@ -1941,7 +2077,7 @@ impl SettingsController {
             .visible
             .borrow()
             .iter()
-            .position(|i| *i == row as usize);
+            .position(|i| i.index() == Some(row as usize));
         if let Some(table) = self.ivars().table.borrow().as_ref() {
             self.ivars().updating.set(true);
             if let Some(index) = pos {
@@ -1964,12 +2100,30 @@ impl SettingsController {
             return;
         }
         let pos = iv.table.borrow().as_ref().map_or(-1, |t| t.selectedRow());
-        let target = iv
-            .visible
-            .borrow()
-            .get(pos as usize)
-            .map_or(-1, |i| *i as isize);
+        let selected = iv.visible.borrow().get(pos as usize).cloned();
         let prev = iv.selected.get();
+        if let Some(Row::Header(group)) = selected {
+            if !self.query().is_empty() || !self.confirm_discard_ok() {
+                self.restore_selection(prev);
+                return;
+            }
+            let mut collapsed = iv.collapsed.borrow_mut();
+            if !collapsed.remove(&group) {
+                collapsed.insert(group);
+            }
+            drop(collapsed);
+            self.reload_table();
+            if iv.visible.borrow().contains(&Row::Profile(prev as usize)) {
+                self.restore_selection(prev);
+            } else {
+                self.select_visible(-1);
+            }
+            if let Some(table) = iv.table.borrow().as_ref() {
+                table.scrollRowToVisible(pos);
+            }
+            return;
+        }
+        let target = selected.and_then(|r| r.index()).map_or(-1, |i| i as isize);
         if target == prev {
             return;
         }
@@ -2040,7 +2194,10 @@ impl SettingsController {
             g.setHidden(pane != 1);
         }
         if let Some(a) = self.ivars().about_pane.borrow().as_ref() {
-            a.setHidden(pane != 2);
+            a.setHidden(pane != 3);
+        }
+        if let Some(w) = self.ivars().workspaces.get() {
+            w.view.setHidden(pane != 2);
         }
         let has_selection = self.ivars().selected.get() >= 0;
         let is_ssh = self
@@ -2279,6 +2436,7 @@ impl SettingsController {
         self.set_secure(&iv.gateway_password, "");
         if let Some(c) = conn {
             self.set_field(&iv.name, &c.name);
+            self.set_field(&iv.group, &c.group);
             self.set_field(&iv.host, &c.host);
             self.set_field(&iv.port, &c.port.to_string());
             self.set_field(&iv.user, &c.username);
@@ -2313,7 +2471,9 @@ impl SettingsController {
             self.set_check(&iv.reconnect, c.rdp.reconnect);
             self.set_check(&iv.keep_alive, c.rdp.keep_alive);
         } else {
-            for f in [&iv.name, &iv.host, &iv.port, &iv.user, &iv.domain] {
+            for f in [
+                &iv.name, &iv.group, &iv.host, &iv.port, &iv.user, &iv.domain,
+            ] {
                 self.set_field(f, "");
             }
             self.set_secure(&iv.password, "");
@@ -2435,6 +2595,7 @@ impl SettingsController {
             }
         });
         connection.name = name;
+        connection.group = self.read_field(&iv.group).trim().to_owned();
         connection.kind = kind;
         connection.host = host;
         connection.port = port;
@@ -2484,6 +2645,7 @@ impl SettingsController {
         }
         let connection_id = connection.id.clone();
         let gateway_account = saved_gateway_account(connection);
+        let saved_group = connection.group.clone();
 
         if !self.save_document(&mut document) {
             return false;
@@ -2505,6 +2667,7 @@ impl SettingsController {
         }
         *iv.document.borrow_mut() = document;
         iv.draft.take();
+        iv.collapsed.borrow_mut().remove(&saved_group);
         self.update_visibility();
         if let Some(account) = gateway_account {
             let password = self.read_secure(&iv.gateway_password);
@@ -2578,7 +2741,7 @@ impl SettingsController {
                 .visible
                 .borrow()
                 .iter()
-                .position(|i| *i == row as usize)
+                .position(|i| i.index() == Some(row as usize))
                 .unwrap_or_default();
             let set = NSIndexSet::indexSetWithIndex(index);
             table.selectRowIndexes_byExtendingSelection(&set, false);
@@ -2608,11 +2771,21 @@ mod tests {
             c.host = host.into();
             doc.connections.push(c);
         }
+        let filtered_rows = |doc: &Document, query: &str| {
+            groups::rows(doc, query, &HashSet::new())
+                .iter()
+                .filter_map(Row::index)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(filtered_rows(&doc, "OFFICE"), [0, 1, 2]);
         assert_eq!(filtered_rows(&doc, " Example "), [1]);
         assert_eq!(filtered_rows(&doc, ".0.2."), [2]);
         assert!(filtered_rows(&doc, "missing").is_empty());
         let id = doc.connections[1].id.clone();
+        let move_profile = |d: &mut Document, id: &str, pos| {
+            let rows = groups::rows(d, "", &HashSet::new());
+            groups::move_profile(&mut d.connections, id, &rows, pos, false)
+        };
         assert_eq!(move_profile(&mut doc, &id, 3), Some(2));
         assert_eq!(doc.connections[2].host, "server.example");
         assert_eq!(move_profile(&mut doc, &id, 0), Some(0));

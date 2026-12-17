@@ -1,6 +1,6 @@
 # IronRDP DVC
 
-This copy of upstream 0.10.0 limits each assembled dynamic-channel message
+This copy of upstream 0.10.1 limits each assembled dynamic-channel message
 to 128 MiB before collecting fragments. It also checks the announced size
 before decompressing a compressed first fragment. This accommodates a full
 4096x4096 desktop with protocol overhead. Clipboard file streaming uses a

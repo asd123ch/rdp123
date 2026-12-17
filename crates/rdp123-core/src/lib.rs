@@ -5,6 +5,7 @@
 //! The `rdp123-app` crate provides the macOS front-end on top.
 
 pub mod audio;
+pub mod avd;
 pub mod framebuffer;
 pub mod gfx;
 pub mod keymap;

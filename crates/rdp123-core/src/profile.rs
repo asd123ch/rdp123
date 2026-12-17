@@ -4,7 +4,7 @@
 //! Passwords are NEVER stored here — only in the macOS Keychain (see
 //! [`crate::secrets`]). The file is safe to hand-edit.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::net::IpAddr;
@@ -27,6 +27,11 @@ const DOCUMENT_VERSION: u32 = 1;
 const MAX_RECONNECTS_PER_MINUTE: u32 = 60;
 pub(crate) const MIN_REMOTE_DIMENSION: u16 = 200;
 pub(crate) const MAX_REMOTE_DIMENSION: u16 = 8192;
+
+pub(crate) fn valid_resolution((width, height): (u16, u16)) -> bool {
+    let supported = MIN_REMOTE_DIMENSION..=MAX_REMOTE_DIMENSION;
+    supported.contains(&width) && supported.contains(&height)
+}
 
 /// The kind of remote a profile connects to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,6 +365,8 @@ pub struct Connection {
     #[serde(default = "new_id")]
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
     pub kind: ConnectionKind,
     pub host: String,
     pub port: u16,
@@ -388,6 +395,7 @@ impl Connection {
         Self {
             id: new_id(),
             name: name.into(),
+            group: String::new(),
             kind,
             host: String::new(),
             port: Self::default_port(kind),
@@ -401,6 +409,9 @@ impl Connection {
     pub fn validate(&self) -> Result<()> {
         validate_label("connection id", &self.id)?;
         validate_label("connection name", &self.name)?;
+        if !self.group.is_empty() {
+            validate_label("group name", &self.group)?;
+        }
         validate_host(&self.host)?;
         if self.kind == ConnectionKind::Rdp {
             if let Some(gateway) = &self.rdp.gateway {
@@ -436,9 +447,7 @@ impl Connection {
                 .rdp
                 .resolution
                 .context("fixed resolution requires a width and height")?;
-            if !(MIN_REMOTE_DIMENSION..=MAX_REMOTE_DIMENSION).contains(&width)
-                || !(MIN_REMOTE_DIMENSION..=MAX_REMOTE_DIMENSION).contains(&height)
-            {
+            if !valid_resolution((width, height)) {
                 bail!(
                     "fixed resolution must be between {MIN_REMOTE_DIMENSION} and \
                      {MAX_REMOTE_DIMENSION} pixels per dimension"
@@ -563,6 +572,9 @@ impl Default for Settings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Document {
     pub version: u32,
+    /// Explicitly created groups remain drop targets even without members.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub groups: BTreeSet<String>,
     #[serde(default)]
     pub connections: Vec<Connection>,
     #[serde(default)]
@@ -573,6 +585,7 @@ impl Default for Document {
     fn default() -> Self {
         Self {
             version: DOCUMENT_VERSION,
+            groups: BTreeSet::new(),
             connections: Vec::new(),
             settings: Settings::default(),
         }
@@ -580,6 +593,18 @@ impl Default for Document {
 }
 
 impl Document {
+    pub fn add_group(&mut self, name: &str) -> Result<()> {
+        let name = name.trim();
+        validate_label("Group name", name)?;
+        if name.eq_ignore_ascii_case("Ungrouped") {
+            bail!("Ungrouped is reserved for connections without a group.");
+        }
+        if self.connections.iter().any(|c| c.group == name) || !self.groups.insert(name.into()) {
+            bail!("A group with this name already exists.");
+        }
+        Ok(())
+    }
+
     pub fn duplicate_connection(&mut self, id: &str) -> Option<usize> {
         let index = self
             .connections
@@ -610,6 +635,9 @@ impl Document {
                 "unsupported connections file version {} (expected {DOCUMENT_VERSION})",
                 self.version
             );
+        }
+        for group in &self.groups {
+            validate_label("group name", group)?;
         }
         let mut ids = HashSet::with_capacity(self.connections.len());
         for connection in &self.connections {
@@ -984,6 +1012,7 @@ mod tests {
         for kind in [ConnectionKind::Rdp, ConnectionKind::Ssh] {
             let mut original = Connection::new("Office", kind);
             original.host = "server.example".into();
+            original.group = "Office".into();
             original.username = "user".into();
             original.domain = Some("example".into());
             original.cert_fingerprint = Some("trusted-key".into());
@@ -1043,6 +1072,22 @@ mod tests {
             },
             dir,
         )
+    }
+
+    #[test]
+    fn independent_groups_persist_without_creating_profiles() {
+        let (store, dir) = test_store();
+        let mut doc: Document = serde_json::from_str(r#"{"version":1,"connections":[]}"#).unwrap();
+        assert!(doc.groups.is_empty());
+        doc.add_group("  Lab  ").unwrap();
+        for invalid in ["", " ", "Lab", "Ungrouped", "Bad\nName"] {
+            assert!(doc.add_group(invalid).is_err());
+        }
+        store.save_document(&doc).unwrap();
+        let saved = store.load_document().unwrap();
+        assert_eq!(saved.groups, BTreeSet::from(["Lab".to_string()]));
+        assert!(saved.connections.is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

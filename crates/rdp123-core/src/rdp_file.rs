@@ -28,9 +28,10 @@ pub fn new_rdp(address: &str, username: &str) -> Result<Connection> {
 pub struct Import {
     pub connection: Connection,
     pub ignored: Vec<String>,
+    pub size_fallback: bool,
 }
 
-pub fn import(reader: impl Read) -> Result<Import> {
+pub(crate) fn read_text(reader: impl Read) -> Result<String> {
     const MAX: u64 = 1024 * 1024;
     let mut bytes = Vec::new();
     reader.take(MAX + 1).read_to_end(&mut bytes)?;
@@ -48,6 +49,10 @@ pub fn import(reader: impl Read) -> Result<Import> {
     } else {
         String::from_utf8(bytes)?
     };
+    Ok(text)
+}
+
+pub(crate) fn properties(text: &str) -> Result<BTreeMap<String, (&str, &str)>> {
     let mut fields = BTreeMap::new();
     for line in text
         .trim_start_matches('\u{feff}')
@@ -72,6 +77,12 @@ pub fn import(reader: impl Read) -> Result<Import> {
             "Duplicate or malformed RDP property."
         );
     }
+    Ok(fields)
+}
+
+pub fn import(reader: impl Read) -> Result<Import> {
+    let text = read_text(reader)?;
+    let mut fields = properties(&text)?;
     let mut get = |key: &str, ty: &str| -> Result<Option<&str>> {
         match fields.remove(key) {
             Some((t, v)) if t.eq_ignore_ascii_case(ty) => Ok(Some(v)),
@@ -120,14 +131,19 @@ pub fn import(reader: impl Read) -> Result<Import> {
         Some("32") | None => {}
         _ => ignored.push("session bpp".into()),
     }
-    match (get("desktopwidth", "i")?, get("desktopheight", "i")?) {
-        (Some(w), Some(h)) => {
-            opts.resolution = Some((w.parse()?, h.parse()?));
+    let dimensions = (get("desktopwidth", "i"), get("desktopheight", "i"));
+    let has_size = !matches!(dimensions, (Ok(None), Ok(None)));
+    if let (Ok(Some(w)), Ok(Some(h))) = dimensions {
+        opts.resolution = w
+            .parse()
+            .ok()
+            .zip(h.parse().ok())
+            .filter(|&size| crate::profile::valid_resolution(size));
+        if opts.resolution.is_some() {
             opts.resolution_mode = ResolutionMode::Fixed;
         }
-        (None, None) => {}
-        _ => bail!("Specify both desktop width and height."),
     }
+    let size_fallback = has_size && opts.resolution.is_none();
     let server = get("gatewayhostname", "s")?.unwrap_or("");
     let method = get("gatewayusagemethod", "i")?;
     c.validate()?;
@@ -165,6 +181,7 @@ pub fn import(reader: impl Read) -> Result<Import> {
     Ok(Import {
         connection: c,
         ignored,
+        size_fallback,
     })
 }
 
@@ -192,6 +209,36 @@ mod tests {
         }
     }
     #[test]
+    fn invalid_sizes_fall_back_without_discarding_other_settings() {
+        for size in [
+            "desktopwidth:i:65535\ndesktopheight:i:20",
+            "desktopwidth:i:0\ndesktopheight:i:0",
+            "desktopwidth:i:1920",
+            "desktopheight:i:1080",
+            "desktopwidth:i:1920\ndesktopheight:i:8193",
+            "desktopwidth:i:-1\ndesktopheight:i:900",
+            "desktopwidth:i:999999\ndesktopheight:i:1080",
+            "desktopwidth:i:auto\ndesktopheight:i:1080",
+            "desktopwidth:s:1920\ndesktopheight:i:1080",
+        ] {
+            let data = format!("full address:s:pc\nusername:s:test\nredirectclipboard:i:1\n{size}");
+            let imported = import(data.as_bytes()).unwrap();
+            assert!(imported.size_fallback, "{size}");
+            let c = imported.connection;
+            assert_eq!(c.rdp.resolution_mode, ResolutionMode::FitToWindow);
+            assert_eq!(c.rdp.resolution, None);
+            assert_eq!(c.rdp.clipboard, ClipboardMode::Bidirectional);
+            assert_eq!(c.username, "test");
+        }
+        assert!(!import(&b"full address:s:pc"[..]).unwrap().size_fallback);
+        let valid =
+            import(&b"full address:s:pc\ndesktopwidth:i:200\ndesktopheight:i:8192"[..]).unwrap();
+        assert!(!valid.size_fallback);
+        assert_eq!(valid.connection.rdp.resolution_mode, ResolutionMode::Fixed);
+        assert_eq!(valid.connection.rdp.resolution, Some((200, 8192)));
+    }
+
+    #[test]
     fn rejects_ambiguous_or_invalid_files() {
         for line in [
             "gatewaybrokeringtype:i:1",
@@ -203,7 +250,8 @@ mod tests {
             "FULL ADDRESS:s:evil",
             "server port:i:0",
             "username:b:secret",
-            "desktopwidth:i:65535\ndesktopheight:i:20",
+            "desktopwidth:i:0\ndesktopheight:i:0\ngatewayhostname:s:gw",
+            "desktopwidth:i:0\ndesktopwidth:i:1920",
             "bad",
             "username:s:bad\0value",
         ] {
