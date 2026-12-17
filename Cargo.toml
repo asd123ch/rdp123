@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.16"
+version = "0.7.20"
 edition = "2021"
 rust-version = "1.94"
 license = "AGPL-3.0-only"
@@ -85,6 +85,7 @@ objc2-web-kit = { version = "0.3", default-features = false, features = [
     "WKNavigationDelegate",
     "WKWebView",
     "WKWebViewConfiguration",
+    "WKWebsiteDataStore",
 ] }
 block2 = "0.6"
 dispatch2 = "0.3"

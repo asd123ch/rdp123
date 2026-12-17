@@ -35,6 +35,22 @@ impl Row {
     }
 }
 
+pub fn context_ids(doc: &Document, selected: &[usize], clicked: Option<&Row>) -> Vec<String> {
+    let Some(Row::Profile(index)) = clicked else {
+        return Vec::new();
+    };
+    let Some(profile) = doc.connections.get(*index) else {
+        return Vec::new();
+    };
+    if !selected.contains(index) {
+        return vec![profile.id.clone()];
+    }
+    selected
+        .iter()
+        .filter_map(|&i| doc.connections.get(i).map(|c| c.id.clone()))
+        .collect()
+}
+
 pub fn rows(doc: &Document, query: &str, collapsed: &HashSet<String>) -> Vec<Row> {
     let q = query.trim().to_lowercase();
     let sections = sections(&doc.connections, doc.groups.iter().map(String::as_str));
@@ -121,6 +137,22 @@ mod tests {
             connections,
             ..Document::default()
         }
+    }
+
+    #[test]
+    fn context_actions_only_target_visible_saved_profiles() {
+        let doc = profiles();
+        let rows = rows(&doc, "lab", &HashSet::new());
+        let selected: Vec<_> = rows.iter().filter_map(Row::index).collect();
+        assert_eq!(selected, [0, 3]);
+        let id = |i: usize| doc.connections[i].id.clone();
+        assert_eq!(context_ids(&doc, &selected, rows.last()), [id(0), id(3)]);
+        assert_eq!(context_ids(&doc, &[0], rows.last()), [id(3)]);
+        assert_eq!(context_ids(&doc, &[], rows.last()), [id(3)]);
+        assert!(context_ids(&doc, &selected, rows.first()).is_empty());
+        assert!(context_ids(&doc, &selected, None).is_empty());
+        let draft = Profile(doc.connections.len());
+        assert!(context_ids(&doc, &selected, Some(&draft)).is_empty());
     }
 
     #[test]

@@ -148,7 +148,8 @@ pub fn import(reader: impl Read) -> Result<Import> {
     let method = get("gatewayusagemethod", "i")?;
     c.validate()?;
     match (method, server) {
-        (None | Some("0" | "4"), "") => {}
+        // Automatic mode tries a direct connection first. No hostname means no fallback.
+        (None | Some("0" | "2" | "4"), "") => {}
         (Some("1"), s) if !s.is_empty() => {
             parse_gateway_endpoint(s)?;
             // A file cannot authorise forwarding the PC password to another server.
@@ -236,6 +237,19 @@ mod tests {
         assert!(!valid.size_fallback);
         assert_eq!(valid.connection.rdp.resolution_mode, ResolutionMode::Fixed);
         assert_eq!(valid.connection.rdp.resolution, Some((200, 8192)));
+    }
+
+    #[test]
+    fn imports_direct_export_with_empty_automatic_gateway_and_zero_size() {
+        let file = b"full address:s:pc\r\ndesktopwidth:i:0\r\ndesktopheight:i:0\r\n\
+                     gatewayusagemethod:i:2\r\ngatewayhostname:s:\r\ngatewaybrokeringtype:i:0\r\n";
+        let imported = import(&file[..]).unwrap();
+        assert!(imported.connection.rdp.gateway.is_none());
+        assert!(imported.size_fallback);
+        assert_eq!(
+            imported.connection.rdp.resolution_mode,
+            ResolutionMode::FitToWindow
+        );
     }
 
     #[test]

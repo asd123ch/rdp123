@@ -768,6 +768,86 @@ impl ProfileStore {
         Ok(merged)
     }
 
+    /// Append reviewed profiles to the latest document without rewriting existing credentials.
+    pub fn import_connections(
+        &self,
+        mut incoming: Vec<Connection>,
+        group: &str,
+        username: &str,
+        password: &str,
+        gateway_user: &str,
+    ) -> Result<Document> {
+        let group = group.trim();
+        if group.eq_ignore_ascii_case("Ungrouped") {
+            bail!("Leave Group empty for ungrouped connections.");
+        }
+        let username = username.trim();
+        let mut doc = self.load_document()?;
+        let mut remember = Vec::new();
+        for c in &mut incoming {
+            if c.kind != ConnectionKind::Rdp {
+                bail!("Only RDP profiles can be imported.");
+            }
+            c.group = group.to_owned();
+            if let Some(gw) = &mut c.rdp.gateway {
+                validate_label("RD Gateway username", gateway_user.trim())?;
+                gw.username = gateway_user.trim().into();
+                gw.use_pc_credentials = false;
+                gw.password_policy = PasswordPolicy::AlwaysAsk;
+            }
+            c.rdp.password_policy = PasswordPolicy::AlwaysAsk;
+            if c.rdp.authentication == AuthenticationMode::Password {
+                if !username.is_empty() {
+                    let (domain, user) = match username.split_once('\\') {
+                        Some((domain, user)) => {
+                            validate_label("Domain", domain)?;
+                            validate_label("Username", user)?;
+                            (Some(domain.into()), user)
+                        }
+                        None => (None, username),
+                    };
+                    c.domain = domain;
+                    c.username = user.into();
+                }
+                if !password.is_empty() {
+                    validate_label("Shared PC username", username)?;
+                    c.rdp.password_policy = PasswordPolicy::Remember;
+                    remember.push(c.id.clone());
+                }
+            }
+        }
+        if incoming.is_empty() {
+            bail!("Select at least one connection.");
+        }
+        if remember.is_empty() && !password.is_empty() {
+            bail!("Microsoft Entra connections do not use a saved PC password.");
+        }
+        doc.connections.append(&mut incoming);
+        // Check all IDs and settings before writing any new Keychain entries.
+        doc.validate()?;
+        let mut written = 0;
+        let result = (|| {
+            for id in &remember {
+                crate::secrets::store_password(id, password)?;
+                written += 1;
+            }
+            self.save_document(&doc)
+        })();
+        if let Err(error) = result {
+            let mut failures = 0;
+            for id in &remember[..written] {
+                if crate::secrets::delete_password(id).is_err() {
+                    failures += 1;
+                }
+            }
+            if failures > 0 {
+                bail!("{error:#}. Could not remove {failures} new Keychain entries.");
+            }
+            return Err(error);
+        }
+        Ok(doc)
+    }
+
     /// Load just the connection list.
     pub fn load(&self) -> Result<Vec<Connection>> {
         Ok(self.load_document()?.connections)
@@ -1072,6 +1152,89 @@ mod tests {
             },
             dir,
         )
+    }
+
+    #[test]
+    fn bulk_import_preserves_existing_profiles_and_separates_gateway_accounts() {
+        use crate::rdp_file::{import, new_rdp};
+        let (store, dir) = test_store();
+        let original = new_rdp("existing.example", "user").unwrap();
+        store.save(std::slice::from_ref(&original)).unwrap();
+        let mut profiles = (0..226)
+            .map(|i| new_rdp(&format!("pc{i}.example"), "old").unwrap())
+            .collect::<Vec<_>>();
+        let file =
+            b"full address:s:pc.example\ngatewayhostname:s:gw.example\ngatewayusagemethod:i:1";
+        profiles.push(import(&file[..]).unwrap().connection);
+        assert!(store
+            .import_connections(profiles.clone(), "Lab", "user", "", "")
+            .is_err());
+        assert_eq!(store.load().unwrap().len(), 1);
+        store
+            .import_connections(profiles, " Lab ", r"TEAM\alice", "", "gateway-user")
+            .unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(saved.len(), 228);
+        assert_eq!(serde_json::json!(saved[0]), serde_json::json!(original));
+        assert!(saved[1..].iter().all(|c| c.group == "Lab"
+            && c.username == "alice"
+            && c.domain.as_deref() == Some("TEAM")
+            && c.rdp.password_policy == PasswordPolicy::AlwaysAsk));
+        let gw = saved.last().unwrap().rdp.gateway.as_ref().unwrap();
+        assert_eq!(gw.username, "gateway-user");
+        assert!(!gw.use_pc_credentials);
+        assert_eq!(gw.password_policy, PasswordPolicy::AlwaysAsk);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Uses temporary macOS Keychain entries"]
+    fn bulk_import_keychain_and_rollback() {
+        use crate::{rdp_file::new_rdp, secrets};
+        let (store, dir) = test_store();
+        let first = new_rdp("one.example", "").unwrap();
+        let second = new_rdp("two.example", "").unwrap();
+        let mut entra = new_rdp("cloud.example", "user@example.com").unwrap();
+        entra.rdp.authentication = AuthenticationMode::EntraWeb;
+        let password = new_id();
+        let profiles = vec![first.clone(), second.clone(), entra.clone()];
+        let save = |store: &ProfileStore| {
+            store.import_connections(profiles.clone(), "", "alice", &password, "")
+        };
+        let broken = ProfileStore {
+            path: dir.join("missing/connections.json"),
+        };
+        assert!(save(&broken).is_err());
+        for c in &profiles {
+            assert!(secrets::load_password(&c.id).unwrap().is_none());
+        }
+        let saved = save(&store).unwrap();
+        let loaded = profiles
+            .iter()
+            .map(|c| secrets::load_password(&c.id))
+            .collect::<Vec<_>>();
+        for c in [&first, &second] {
+            secrets::delete_password(&c.id).unwrap();
+        }
+        assert!(!fs::read_to_string(store.path())
+            .unwrap()
+            .contains(&password));
+        assert_eq!(
+            serde_json::json!(saved.connections[2]),
+            serde_json::json!(entra)
+        );
+        for (index, result) in loaded.into_iter().enumerate() {
+            if index < 2 {
+                assert!(result.unwrap().as_ref() == Some(&password));
+                assert_eq!(
+                    saved.connections[index].rdp.password_policy,
+                    PasswordPolicy::Remember
+                );
+            } else {
+                assert!(result.unwrap().is_none());
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

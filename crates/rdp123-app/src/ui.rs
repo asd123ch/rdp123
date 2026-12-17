@@ -505,12 +505,25 @@ pub fn confirm_unsaved(mtm: MainThreadMarker, name: &str) -> UnsavedChoice {
     }
 }
 
-pub fn confirm_delete(mtm: MainThreadMarker, name: &str) -> bool {
+pub fn confirm_delete(mtm: MainThreadMarker, connections: &[rdp123_core::Connection]) -> bool {
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&NSString::from_str(&format!("Delete “{name}”?")));
+    let title = match connections {
+        [] => return false,
+        [c] => format!("Delete “{}”?", c.name),
+        many => {
+            let names = many
+                .iter()
+                .map(|c| format!("{} ({})", c.name, c.host))
+                .collect::<Vec<_>>()
+                .join("\n");
+            show_details(mtm, &alert, &names);
+            format!("Delete {} connections?", many.len())
+        }
+    };
+    alert.setMessageText(&NSString::from_str(&title));
     alert.setInformativeText(&NSString::from_str(
-        "The connection and its saved Keychain password will be removed.",
+        "Any associated passwords will also be removed from Keychain.",
     ));
     alert.addButtonWithTitle(&NSString::from_str("Cancel"));
     alert.addButtonWithTitle(&NSString::from_str("Delete"));

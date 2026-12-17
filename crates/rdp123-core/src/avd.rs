@@ -72,6 +72,11 @@ impl SignIn {
             .filter(|s| !s.is_empty())
             .context(SIGN_IN_AGAIN)?;
         Ok(Account(Arc::new(Tokens {
+            label: tokens
+                .id_token
+                .as_deref()
+                .and_then(username_hint)
+                .or_else(|| username_hint(&tokens.access_token)),
             refresh: Mutex::new(Zeroizing::new(refresh)),
             first: Mutex::new(Some(Zeroizing::new(std::mem::take(
                 &mut tokens.access_token,
@@ -82,6 +87,7 @@ impl SignIn {
 
 #[derive(Deserialize, ZeroizeOnDrop)]
 struct Response {
+    id_token: Option<String>,
     access_token: String,
     refresh_token: Option<String>,
 }
@@ -112,6 +118,7 @@ async fn token_request(endpoint: &str, pairs: &[(&str, &str)]) -> Result<Respons
 // IronRDP's default OAuth provider writes a JSON refresh-token cache. Reuse the
 // Mac sign-in instead and keep rotating refresh tokens only in memory.
 struct Tokens {
+    label: Option<String>,
     refresh: Mutex<Zeroizing<String>>,
     first: Mutex<Option<Zeroizing<String>>>,
 }
@@ -227,6 +234,7 @@ pub struct Account(Arc<Tokens>);
 pub struct Desktop {
     pub workspace: String,
     pub name: String,
+    owner: std::sync::Weak<Tokens>,
     source: Source,
 }
 
@@ -236,7 +244,21 @@ enum Source {
     Inline(Arc<Zeroizing<String>>),
 }
 
+fn workspace_error(action: &str, error: cloud::Error) -> anyhow::Error {
+    match error {
+        cloud::Error::HttpStatus(status) => {
+            anyhow::Error::new(error).context(format!("Could not {action} (HTTP {status})."))
+        }
+        other => other.into(),
+    }
+}
+
 impl Account {
+    /// For display only. Distinct sessions can have the same username.
+    pub fn label(&self) -> Option<&str> {
+        self.0.label.as_deref()
+    }
+
     async fn bearer(&self) -> Result<Zeroizing<String>> {
         if let Some(token) = self.0.first.lock().await.take() {
             return Ok(token);
@@ -251,13 +273,17 @@ impl Account {
         let client = CloudPcClient::new()?;
         let url = Url::parse("https://rdweb.wvd.microsoft.com/api/arm/feeddiscovery")?;
         let token = self.bearer().await?;
-        let feeds = client.discover_avd_feeds(url, &token).await?;
+        let feeds = client
+            .discover_avd_feeds(url, &token)
+            .await
+            .map_err(|e| workspace_error("find your workspaces", e))?;
         ensure!(feeds.len() <= 128, "Too many Azure workspace feeds.");
         let mut desktops = Vec::new();
         for sub in feeds {
             let feed = client
                 .fetch_avd_workspace_feed(sub.feed_url, &token)
-                .await?;
+                .await
+                .map_err(|e| workspace_error("load the workspace desktop list", e))?;
             let workspace = feed
                 .workspace_name
                 .or(sub.tenant_display_name)
@@ -274,6 +300,7 @@ impl Account {
                 desktops.push(Desktop {
                     workspace: workspace.clone(),
                     name: resource.title,
+                    owner: Arc::downgrade(&self.0),
                     source,
                 });
             }
@@ -282,24 +309,29 @@ impl Account {
         Ok(desktops)
     }
 
-    pub async fn launch(&self, desktop: Desktop) -> Result<Launch> {
-        let file = match desktop.source {
-            Source::Download(url) => {
-                let token = self.bearer().await?;
-                let (file, _) = CloudPcClient::new()?
-                    .download_avd_rdp_file(url, &token)
-                    .await?;
-                Arc::new(Zeroizing::new(file))
-            }
-            Source::Inline(file) => file,
-        };
-        self.parse_verified(&file, Some(desktop.name))
-    }
-
     pub fn open_file(&self, reader: impl std::io::Read) -> Result<Launch> {
         let file = Zeroizing::new(rdp_file::read_text(reader)?);
         cloud::verify_rdp_signature(&file).context("Cannot verify this Azure desktop file.")?;
         self.parse_verified(&file, None)
+    }
+}
+
+impl Desktop {
+    pub async fn launch(self) -> Result<Launch> {
+        // A menu selection must never borrow the currently selected account's credentials.
+        let account = Account(self.owner.upgrade().context(SIGN_IN_AGAIN)?);
+        let file = match self.source {
+            Source::Download(url) => {
+                let token = account.bearer().await?;
+                let (file, _) = CloudPcClient::new()?
+                    .download_avd_rdp_file(url, &token)
+                    .await
+                    .map_err(|e| workspace_error("download the desktop connection file", e))?;
+                Arc::new(Zeroizing::new(file))
+            }
+            Source::Inline(file) => file,
+        };
+        account.parse_verified(&file, Some(self.name))
     }
 }
 
@@ -400,9 +432,52 @@ mod tests {
 
     fn account() -> Account {
         Account(Arc::new(Tokens {
+            label: Some("shared@example.invalid".into()),
             refresh: Mutex::new(Zeroizing::new(String::new())),
             first: Mutex::new(None),
         }))
+    }
+
+    #[test]
+    fn display_hint_is_optional_and_rejects_control_characters() {
+        let jwt = |text| format!("header.{}.signature", URL_SAFE_NO_PAD.encode(text));
+        assert_eq!(
+            username_hint(&jwt(r#"{"preferred_username":"user@example.invalid"}"#)).as_deref(),
+            Some("user@example.invalid")
+        );
+        assert_eq!(username_hint(&jwt(r#"{"upn":"bad\nlabel"}"#)), None);
+        assert_eq!(username_hint("opaque"), None);
+    }
+
+    #[tokio::test]
+    async fn desktop_stays_bound_to_its_account_even_with_identical_names() {
+        let first = account();
+        let second = account();
+        let desktop = |a: &Account| Desktop {
+            workspace: "Work".into(),
+            name: "Desktop".into(),
+            source: Source::Inline(Arc::new(Zeroizing::new(FILE.into()))),
+            owner: Arc::downgrade(&a.0),
+        };
+        let a = desktop(&first);
+        let b = desktop(&second);
+        assert_eq!(first.label(), second.label());
+        assert!(a.clone().launch().await.is_ok());
+        drop(first);
+        assert_eq!(a.launch().await.err().unwrap().to_string(), SIGN_IN_AGAIN);
+        assert!(b.launch().await.is_ok());
+    }
+
+    #[test]
+    fn workspace_http_errors_identify_the_failed_step_and_status() {
+        let error = workspace_error(
+            "download the desktop connection file",
+            cloud::Error::HttpStatus(400),
+        );
+        assert_eq!(
+            error.to_string(),
+            "Could not download the desktop connection file (HTTP 400)."
+        );
     }
 
     #[test]

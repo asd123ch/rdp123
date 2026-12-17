@@ -5,12 +5,14 @@ use std::cell::RefCell;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowDelegate, NSWindowStyleMask};
+use objc2_app_kit::{
+    NSApplication, NSBackingStoreType, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURLRequest, NSURL};
 use objc2_web_kit::{
     WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKWebView,
-    WKWebViewConfiguration,
+    WKWebViewConfiguration, WKWebsiteDataStore,
 };
 use tokio::sync::oneshot;
 use url::Url;
@@ -77,6 +79,29 @@ impl WebAuthController {
     }
 
     pub fn show(&self, mtm: MainThreadMarker, authorization_url: &str) -> Result<(), String> {
+        let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
+        self.show_with_configuration(mtm, authorization_url, &configuration)
+    }
+
+    pub fn show_workspace(
+        &self,
+        mtm: MainThreadMarker,
+        authorization_url: &str,
+    ) -> Result<(), String> {
+        let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
+        // Keep each workspace login separate from the other accounts and regular RDP sign-in.
+        unsafe {
+            configuration.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm))
+        };
+        self.show_with_configuration(mtm, authorization_url, &configuration)
+    }
+
+    fn show_with_configuration(
+        &self,
+        mtm: MainThreadMarker,
+        authorization_url: &str,
+        configuration: &WKWebViewConfiguration,
+    ) -> Result<(), String> {
         let url = NSURL::URLWithString(&NSString::from_str(authorization_url))
             .ok_or_else(|| "Microsoft returned an invalid sign-in URL".to_string())?;
 
@@ -99,9 +124,8 @@ impl WebAuthController {
         unsafe { window.setReleasedWhenClosed(false) };
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
 
-        let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
         let web_view = unsafe {
-            WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &configuration)
+            WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, configuration)
         };
         web_view.setAutoresizingMask(
             objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
@@ -117,6 +141,25 @@ impl WebAuthController {
         window.makeKeyAndOrderFront(None);
         *self.ivars().window.borrow_mut() = Some(window);
         Ok(())
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.ivars().reply.borrow().is_some()
+    }
+
+    pub fn bring_to_front(&self) {
+        let Some(window) = self.ivars().window.borrow().clone() else {
+            return;
+        };
+        if !self.is_pending() {
+            return;
+        }
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
+        if window.isMiniaturized() {
+            window.deminiaturize(None);
+        }
+        window.makeKeyAndOrderFront(None);
     }
 
     pub fn cancel(&self) {

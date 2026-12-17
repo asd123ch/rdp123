@@ -2935,7 +2935,7 @@ dependencies = [
 
 [[package]]
 name = "rdp123-app"
-version = "0.7.16"
+version = "0.7.20"
 dependencies = [
  "block2",
  "dispatch2",
@@ -2953,11 +2953,12 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "zeroize",
 ]
 
 [[package]]
 name = "rdp123-core"
-version = "0.7.16"
+version = "0.7.20"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -4616,7 +4617,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.7.16"
+version = "0.7.20"
 dependencies = [
  "anyhow",
 ]

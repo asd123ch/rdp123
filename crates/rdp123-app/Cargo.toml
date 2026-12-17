@@ -29,4 +29,5 @@ dispatch2.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
+zeroize.workspace = true
 tokio.workspace = true

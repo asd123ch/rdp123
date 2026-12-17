@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.7.16" src="https://img.shields.io/badge/version-0.7.16-2f81f7">
+  <img alt="Version 0.7.20" src="https://img.shields.io/badge/version-0.7.20-2f81f7">
   <a href="LICENSE"><img alt="GNU AGPL v3.0" src="https://img.shields.io/badge/license-AGPLv3-3da639"></a>
   <img alt="macOS 11 or newer" src="https://img.shields.io/badge/macOS-11%2B-black">
   <img alt="Rust 1.94 or newer" src="https://img.shields.io/badge/Rust-1.94%2B-b7410e">
@@ -64,7 +64,7 @@ H.264, can be enabled per connection.
 - Browse [Azure Virtual Desktop workspaces](#azure-virtual-desktop-experimental) (experimental).
 - Organize RDP and SSH profiles into collapsible groups and menu bar submenus.
   Search by name, group, host or IP across all groups.
-- Import a `.rdp` file for review, or use Quick Connect without saving a profile.
+- Import one or more `.rdp` files, or use Quick Connect without saving a profile.
 - See open RDP windows marked in the menu and review recent connection errors.
 - Open SSH connections in your preferred terminal using existing keys and config.
 
@@ -139,6 +139,8 @@ Wake on LAN uses the host's MAC address. **Keep session awake** sends an
 invisible key tap while idle and is off by default.
 
 **Revert** discards edits. Switching profiles prompts for unsaved changes.
+Right-click a profile to **Duplicate** or **Delete** it. To delete several,
+Shift-click a range or ⌘-click individual profiles, then right-click the selection.
 **Duplicate** creates an independent profile with a "Copy" suffix. It copies
 any saved PC password, but not a separate gateway password or server-key approval.
 
@@ -148,11 +150,17 @@ group to remove it. You can also enter a **Group** name in a profile or leave
 it blank to keep it in the main menu. Clear the search and save edits before
 dragging profiles onto a group, onto **Ungrouped**, or between rows.
 
-In **Connections**, use **Import .rdp…** to review the address, account,
-display, clipboard, audio and gateway before saving. Incomplete or invalid
-sizes use **Fit to window**. Enter the gateway username separately. Automatic
-gateway selection is unavailable. Verify the destination: import does not
-check signatures, connect, run commands or import passwords.
+**Import .rdp…** opens a single file for review or lets you select multiple
+files (⌘A for all). Check the destinations before saving. Import does not
+verify signatures, connect, run commands or import passwords from files.
+Invalid or incomplete sizes use **Fit to window**. Automatic gateway mode without a gateway
+hostname imports as a direct connection. Enter any gateway username separately.
+
+For multiple files, review the checked connections and optionally choose or
+create a group. Invalid files are skipped. Duplicates are unchecked by default.
+A shared PC username (e.g. `DOMAIN\user`) replaces the account on checked
+password profiles. An optional password is saved separately for each in macOS
+Keychain. Neither is applied to Microsoft Entra or RD Gateway sign-in.
 
 **Quick Connect…** opens a temporary password-based RDP session. Use
 **Save Quick Connection** while the window is open to review and save a
@@ -167,15 +175,16 @@ profile names, host addresses and raw server messages.
 <details>
 <summary><a name="azure-virtual-desktop-experimental"></a>Azure Virtual Desktop (experimental)</summary>
 
-Open **Settings → Workspaces → Sign in with Microsoft**. Select a desktop
-and click **Connect**, or use its workspace submenu in the menu bar.
-**Refresh** reloads the list. To launch a signed Azure `.rdp` file, use
-**Open Azure File** after signing in, not the regular profile importer.
+Open **Settings → Workspaces → Add Account** for each Microsoft work account.
+Use **Show Microsoft Sign-In** in Workspaces or the menu bar to return to a pending sign-in.
+Switch accounts without disconnecting open desktops. Choose a desktop and click
+**Connect**, or use **Azure Virtual Desktop → account → workspace** in the menu bar.
+**Refresh**, **Remove Account** and **Open Azure File** apply only to the selected
+account. Use **Open Azure File** for signed Azure `.rdp` files, not the regular importer.
 
 This preview targets full desktops with Microsoft Entra sign-in in Azure
 Public Cloud. It does not support RemoteApps, clipboard, file transfer,
-audio or automatic reconnect. Workspace tokens stay in memory. Use
-**Remove Account** to clear the list or sign in again after restarting RDP123.
+audio or automatic reconnect. Workspace tokens stay in memory. Sign in again after restarting RDP123.
 
 </details>
 

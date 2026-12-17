@@ -14,6 +14,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::groups::{self, Row};
+mod import;
 mod workspaces;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
@@ -35,7 +36,8 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSArray, NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol, NSString, NSURL,
+    NSArray, NSIndexSet, NSInteger, NSMutableIndexSet, NSNotification, NSObject, NSObjectProtocol,
+    NSString, NSURL,
 };
 
 use rdp123_core::{
@@ -161,6 +163,7 @@ pub struct SettingsIvars {
     document: RefCell<Document>,
     search: RefCell<Option<Retained<NSSearchField>>>,
     visible: RefCell<Vec<Row>>,
+    context_ids: RefCell<Vec<String>>,
     collapsed: RefCell<HashSet<String>>,
     draft: RefCell<Option<Connection>>,
     selected: Cell<isize>,
@@ -345,16 +348,31 @@ define_class!(
     unsafe impl NSMenuDelegate for SettingsController {
         #[unsafe(method(menuNeedsUpdate:))]
         fn update_connection_menu(&self, menu: &NSMenu) {
-            if menu.numberOfItems() > 1 {
-                menu.removeItemAtIndex(1);
-            }
+            menu.removeAllItems();
             let iv = self.ivars();
             let row = iv.table.borrow().as_ref().map_or(-1, |t| t.clickedRow());
-            if let Some(Row::Header(name)) = iv.visible.borrow().get(row as usize) {
-                let doc = iv.document.borrow();
-                if doc.groups.contains(name) && !doc.connections.iter().any(|c| c.group == *name) {
-                    let item = self.group_action(menu,"Delete Empty Group", sel!(deleteEmptyGroup:));
-                    unsafe { item.setRepresentedObject(Some(&NSString::from_str(name))) };
+            let doc = iv.document.borrow();
+            let clicked = iv.visible.borrow().get(row as usize).cloned();
+            let ids = groups::context_ids(&doc, &self.selected_profiles(), clicked.as_ref());
+            match ids.len() {
+                0 => {}
+                1 => {
+                    self.list_action(menu, "Duplicate", sel!(duplicateConnection:));
+                    self.list_action(menu, "Delete…", sel!(removeConnection:));
+                }
+                n => {
+                    self.list_action(menu, &format!("Delete {n} Connections…"), sel!(removeConnection:));
+                }
+            }
+            if !ids.is_empty() {
+                menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
+            }
+            *iv.context_ids.borrow_mut() = ids;
+            self.list_action(menu, "New Group…", sel!(newGroup:));
+            if let Some(Row::Header(name)) = clicked {
+                if doc.groups.contains(&name) && !doc.connections.iter().any(|c| c.group == name) {
+                    let item = self.list_action(menu,"Delete Empty Group", sel!(deleteEmptyGroup:));
+                    unsafe { item.setRepresentedObject(Some(&NSString::from_str(&name))) };
                 }
             }
         }
@@ -365,7 +383,11 @@ define_class!(
         fn should_select_row(&self, _table: &NSTableView, row: NSInteger) -> bool {
             let header = matches!(self.ivars().visible.borrow().get(row as usize), Some(Row::Header(_)));
             !header || (self.query().is_empty() && NSApplication::sharedApplication(self.mtm())
-                .currentEvent().is_none_or(|event| event.r#type() != objc2_app_kit::NSEventType::KeyDown))
+                .currentEvent().is_none_or(|event| {
+                    use objc2_app_kit::{NSEventModifierFlags as Flags, NSEventType};
+                    event.r#type() != NSEventType::KeyDown &&
+                        !event.modifierFlags().intersects(Flags::Shift | Flags::Command)
+                }))
         }
 
         #[unsafe(method(tableViewSelectionDidChange:))]
@@ -457,14 +479,14 @@ define_class!(
         }
 
         #[unsafe(method(duplicateConnection:))]
-        fn duplicate(&self, _s: Option<&AnyObject>) {
+        fn duplicate(&self, sender: &AnyObject) {
+            let ids = self.action_ids(sender);
+            let [id] = ids.as_slice() else { return };
             if !self.confirm_discard_ok() {
                 return;
             }
-            let row = self.ivars().selected.get();
             let mut document = self.ivars().document.borrow().clone();
-            let Some(original) = usize::try_from(row).ok()
-                .and_then(|row| document.connections.get(row)).cloned() else {
+            let Some(original) = document.connections.iter().find(|c| c.id == *id).cloned() else {
                 return;
             };
             let Some(index) = document.duplicate_connection(&original.id) else {
@@ -507,46 +529,40 @@ define_class!(
         }
 
         #[unsafe(method(removeConnection:))]
-        fn remove(&self, _s: Option<&AnyObject>) {
-            if !self.confirm_discard_ok() {
-                return;
-            }
-            let row = self.ivars().selected.get();
-            if row < 0 {
-                return;
-            }
-            let Some(connection) = self
-                .ivars()
-                .document
-                .borrow()
-                .connections
-                .get(row as usize)
-                .cloned()
-            else {
-                return;
-            };
-            if !ui::confirm_delete(self.mtm(), &connection.name) {
+        fn remove(&self, sender: &AnyObject) {
+            let ids: HashSet<_> = self.action_ids(sender).into_iter().collect();
+            if ids.is_empty() || !self.confirm_discard_ok() {
                 return;
             }
             let mut document = self.ivars().document.borrow().clone();
-            document.connections.remove(row as usize);
+            let Some(row) = document.connections.iter().position(|c| ids.contains(&c.id)) else { return };
+            let removed: Vec<_> = document.connections.extract_if(row.., |c| ids.contains(&c.id)).collect();
+            if removed.len() != ids.len() || !ui::confirm_delete(self.mtm(), &removed) {
+                return;
+            }
             if !self.save_document(&mut document) {
                 return;
             }
             *self.ivars().document.borrow_mut() = document;
-            if let Err(error) = secrets::delete_password(&connection.id) {
-                ui::show_error(self.mtm(), "Could not remove saved password", &format!("{error:#}"));
-            }
-            if let Some(account) = saved_gateway_account(&connection) {
-                if let Err(error) = secrets::delete_gateway_password(&account) {
-                    ui::show_error(self.mtm(), "Could not remove gateway password", &format!("{error:#}"));
+            let mut errors = Vec::new();
+            for connection in &removed {
+                if let Err(error) = secrets::delete_password(&connection.id) {
+                    errors.push(format!("{}: {error:#}", connection.name));
+                }
+                if let Some(account) = saved_gateway_account(connection) {
+                    if let Err(error) = secrets::delete_gateway_password(&account) {
+                        errors.push(format!("{} (gateway): {error:#}", connection.name));
+                    }
                 }
             }
             self.ivars().selected.set(-1);
             self.ivars().dirty.set(false);
             self.clear_search();
             let len = self.ivars().document.borrow().connections.len() as isize;
-            self.select_visible(if len == 0 { -1 } else { row.min(len - 1) });
+            self.select_visible((row as isize).min(len - 1));
+            if !errors.is_empty() {
+                ui::show_error(self.mtm(), "Could not remove saved passwords", &errors.join("\n"));
+            }
         }
 
         #[unsafe(method(saveConnection:))]
@@ -1025,7 +1041,8 @@ impl SettingsController {
         column.setWidth(184.0);
         column.setEditable(false);
         let menu = NSMenu::new(mtm);
-        self.group_action(&menu, "New Group…", sel!(newGroup:));
+        table.setAllowsMultipleSelection(true);
+        self.list_action(&menu, "New Group…", sel!(newGroup:));
         menu.setDelegate(Some(ProtocolObject::from_ref(self)));
         unsafe {
             table.setMenu(Some(&menu));
@@ -1760,7 +1777,7 @@ impl SettingsController {
             .unwrap_or(0)
     }
 
-    fn group_action(&self, menu: &NSMenu, label: &str, action: Sel) -> Retained<NSMenuItem> {
+    fn list_action(&self, menu: &NSMenu, label: &str, action: Sel) -> Retained<NSMenuItem> {
         let item = NSMenuItem::new(self.mtm());
         item.setTitle(&NSString::from_str(label));
         unsafe {
@@ -1780,7 +1797,11 @@ impl SettingsController {
         iv.collapsed.borrow_mut().remove(name);
         self.clear_search();
         // Do not repopulate the editor: the selected profile may have unsaved changes.
-        self.restore_selection(iv.selected.get());
+        if iv.selected.get() < 0 {
+            self.select_row(-1);
+        } else {
+            self.restore_selection(iv.selected.get());
+        }
         if let Some(table) = iv.table.borrow().as_ref() {
             if let Some(row) = iv
                 .visible
@@ -1841,6 +1862,7 @@ impl SettingsController {
 
     fn choose_rdp_file(&self) {
         let panel = NSOpenPanel::openPanel(self.mtm());
+        panel.setAllowsMultipleSelection(true);
         #[allow(deprecated)]
         panel.setAllowedFileTypes(Some(&NSArray::from_slice(&[objc2_foundation::ns_string!(
             "rdp"
@@ -1848,25 +1870,25 @@ impl SettingsController {
         if panel.runModal() != NSModalResponseOK {
             return;
         }
-        let Some(path) = panel.URL().and_then(|url| url.to_file_path()) else {
-            return;
+        let paths: Vec<_> = panel
+            .URLs()
+            .iter()
+            .filter_map(|url| url.to_file_path())
+            .collect();
+        let path = match paths.as_slice() {
+            [] => return,
+            [path] => path,
+            _ => {
+                if self.confirm_discard_ok() {
+                    self.import_batch(&paths);
+                }
+                return;
+            }
         };
-        if !path.is_file() {
-            return;
-        }
-        let Ok(file) = std::fs::File::open(path) else {
-            ui::show_error(
-                self.mtm(),
-                "Cannot read RDP file",
-                "Check file permissions.",
-            );
-            return;
-        };
-        let result = rdp123_core::rdp_file::import(file);
-        let imported = match result {
+        let imported = match import::read(path) {
             Ok(i) => i,
             Err(err) => {
-                ui::show_error(self.mtm(), "Cannot import RDP file", &err.to_string());
+                ui::show_error(self.mtm(), "Cannot import RDP file", &err);
                 return;
             }
         };
@@ -2015,6 +2037,12 @@ impl SettingsController {
         !self.ivars().dirty.get()
             && self
                 .ivars()
+                .table
+                .borrow()
+                .as_ref()
+                .is_some_and(|t| t.numberOfSelectedRows() <= 1)
+            && self
+                .ivars()
                 .search
                 .borrow()
                 .as_ref()
@@ -2094,44 +2122,83 @@ impl SettingsController {
         self.populate(if pos.is_some() { row } else { -1 });
     }
 
+    fn selected_profiles(&self) -> Vec<usize> {
+        let iv = self.ivars();
+        let Some(table) = iv.table.borrow().as_ref().cloned() else {
+            return Vec::new();
+        };
+        let selection = table.selectedRowIndexes();
+        iv.visible
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(pos, _)| selection.containsIndex(*pos))
+            .filter_map(|(_, row)| row.index())
+            .collect()
+    }
+
+    fn action_ids(&self, sender: &AnyObject) -> Vec<String> {
+        let iv = self.ivars();
+        if sender.downcast_ref::<NSMenuItem>().is_some() {
+            return iv.context_ids.borrow().clone();
+        }
+        let doc = iv.document.borrow();
+        self.selected_profiles()
+            .into_iter()
+            .filter_map(|i| doc.connections.get(i).map(|c| c.id.clone()))
+            .collect()
+    }
+
     fn handle_selection_change(&self) {
         let iv = self.ivars();
         if iv.updating.get() {
             return;
         }
-        let pos = iv.table.borrow().as_ref().map_or(-1, |t| t.selectedRow());
-        let selected = iv.visible.borrow().get(pos as usize).cloned();
+        let Some(table) = iv.table.borrow().as_ref().cloned() else {
+            return;
+        };
+        let pos = table.selectedRow();
         let prev = iv.selected.get();
-        if let Some(Row::Header(group)) = selected {
-            if !self.query().is_empty() || !self.confirm_discard_ok() {
-                self.restore_selection(prev);
+        let mut profiles = self.selected_profiles();
+        let selected = iv.visible.borrow().get(pos as usize).cloned();
+        if profiles.is_empty() {
+            if let Some(Row::Header(group)) = selected {
+                if !self.query().is_empty() || !self.confirm_discard_ok() {
+                    self.restore_selection(prev);
+                    return;
+                }
+                let mut collapsed = iv.collapsed.borrow_mut();
+                if !collapsed.remove(&group) {
+                    collapsed.insert(group);
+                }
+                drop(collapsed);
+                self.reload_table();
+                if iv.visible.borrow().contains(&Row::Profile(prev as usize)) {
+                    self.restore_selection(prev);
+                } else {
+                    self.select_visible(-1);
+                }
+                table.scrollRowToVisible(pos);
                 return;
             }
-            let mut collapsed = iv.collapsed.borrow_mut();
-            if !collapsed.remove(&group) {
-                collapsed.insert(group);
-            }
-            drop(collapsed);
-            self.reload_table();
-            if iv.visible.borrow().contains(&Row::Profile(prev as usize)) {
-                self.restore_selection(prev);
-            } else {
-                self.select_visible(-1);
-            }
-            if let Some(table) = iv.table.borrow().as_ref() {
-                table.scrollRowToVisible(pos);
-            }
+        }
+        let includes_headers = table.numberOfSelectedRows() as usize != profiles.len();
+        if profiles == [prev as usize] && !includes_headers {
             return;
         }
-        let target = selected.and_then(|r| r.index()).map_or(-1, |i| i as isize);
-        if target == prev {
-            return;
-        }
+        let dirty = iv.dirty.get();
         if !self.confirm_discard_ok() {
             self.restore_selection(prev);
             return;
         }
-        self.select_row(target);
+        if dirty || includes_headers {
+            self.restore_profiles(&profiles);
+            profiles = self.selected_profiles();
+        }
+        self.populate(match profiles.as_slice() {
+            [i] => *i as isize,
+            _ => -1,
+        });
     }
 
     /// Returns true if it is OK to proceed (discard/save handled), false to abort.
@@ -2149,6 +2216,7 @@ impl SettingsController {
                     self.ivars().dirty.set(false);
                     self.update_dirty_ui();
                     self.reload_table();
+                    self.select_visible(self.ivars().selected.get());
                     true
                 } else {
                     false
@@ -2216,11 +2284,25 @@ impl SettingsController {
         for v in self.ivars().ssh_group.borrow().iter() {
             v.setHidden(!has_selection || !is_ssh);
         }
+        let count = self
+            .ivars()
+            .table
+            .borrow()
+            .as_ref()
+            .map_or(0, |t| t.numberOfSelectedRows());
         if let Some(e) = self.ivars().empty_label.borrow().as_ref() {
+            if !has_selection {
+                let text = if count > 1 {
+                    format!("{count} connections selected")
+                } else {
+                    "No connection selected — click + to add one.".into()
+                };
+                e.setStringValue(&NSString::from_str(&text));
+            }
             e.setHidden(has_selection);
         }
         if let Some(b) = self.ivars().remove_button.borrow().as_ref() {
-            b.setEnabled(has_selection && self.ivars().draft.borrow().is_none());
+            b.setEnabled((has_selection || count > 1) && self.ivars().draft.borrow().is_none());
         }
         if let Some(b) = self.ivars().duplicate_button.borrow().as_ref() {
             b.setEnabled(has_selection && self.ivars().draft.borrow().is_none());
@@ -2731,21 +2813,21 @@ impl SettingsController {
     }
 
     fn restore_selection(&self, row: isize) {
-        if row < 0 {
-            return;
+        self.restore_profiles(&[row as usize]);
+    }
+
+    fn restore_profiles(&self, profiles: &[usize]) {
+        let iv = self.ivars();
+        let indexes = NSMutableIndexSet::new();
+        for (pos, row) in iv.visible.borrow().iter().enumerate() {
+            if row.index().is_some_and(|i| profiles.contains(&i)) {
+                indexes.addIndex(pos);
+            }
         }
-        if let Some(table) = self.ivars().table.borrow().as_ref() {
-            self.ivars().updating.set(true);
-            let index = self
-                .ivars()
-                .visible
-                .borrow()
-                .iter()
-                .position(|i| i.index() == Some(row as usize))
-                .unwrap_or_default();
-            let set = NSIndexSet::indexSetWithIndex(index);
-            table.selectRowIndexes_byExtendingSelection(&set, false);
-            self.ivars().updating.set(false);
+        if let Some(table) = iv.table.borrow().as_ref() {
+            iv.updating.set(true);
+            table.selectRowIndexes_byExtendingSelection(&indexes, false);
+            iv.updating.set(false);
         }
     }
 }
