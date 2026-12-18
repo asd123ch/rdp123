@@ -14,6 +14,36 @@ use super::{
 };
 use crate::profile::MAX_REMOTE_DIMENSION;
 
+fn connection_failure(error: &super::ConnectorError) -> String {
+    use super::ConnectorErrorKind as Kind;
+    let mut message = String::from("Azure Virtual Desktop could not connect. Sign in again and refresh your workspace. If this persists, check your organisation’s access policy.");
+    if crate::BETA_DIAGNOSTICS {
+        // Never format the error itself: it can include the full broker response.
+        let stage = match error.kind() {
+            Kind::EntraAuth(code) => format!("Entra 0x{code:08X}"),
+            Kind::AccessDenied => "Access denied".into(),
+            Kind::Credssp(_) => "CredSSP".into(),
+            Kind::Rdstls(_) => "RDSTLS".into(),
+            Kind::Negotiation(_) => "Negotiation".into(),
+            Kind::Decode(_) | Kind::Encode(_) => "RDP protocol".into(),
+            _ if error.location().file().ends_with("/avd.rs") => "Azure gateway".into(),
+            _ => "Connection".into(),
+        };
+        message.push_str(&format!(" [{stage}, AVD-{}]", error.location().line()));
+    }
+    message
+}
+
+#[test]
+fn failure_does_not_leak_server_content_or_build_paths() {
+    use ironrdp_connector::{ConnectorError, ConnectorErrorExt};
+    let error = ConnectorError::reason("private context", "sensitive broker response");
+    let message = connection_failure(&error);
+    assert!(!message.contains("private") && !message.contains("sensitive"));
+    assert!(!message.contains(".rs"));
+    assert_eq!(message.contains("AVD-"), crate::BETA_DIAGNOSTICS);
+}
+
 fn size(fb: &SharedFramebuffer, w: u16, h: u16, events: &EventCb) -> Result<()> {
     ensure!(
         (1..=MAX_REMOTE_DIMENSION).contains(&w) && (1..=MAX_REMOTE_DIMENSION).contains(&h),
@@ -108,8 +138,7 @@ pub(super) async fn run(
                     events(SessionEvent::Disconnected{reason:reason.into()});
                     return Ok(());
                 }
-                // Upstream errors can contain the full broker response.
-                Output::ConnectionFailure(_) => bail!("Azure Virtual Desktop could not connect. Sign in again and refresh your workspace. If this persists, check your organisation’s access policy."),
+                Output::ConnectionFailure(error) => bail!(connection_failure(&error)),
                 _ => {}
             }
         }

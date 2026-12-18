@@ -21,6 +21,8 @@ pub mod update;
 mod videotoolbox;
 pub mod wol;
 
+const BETA_DIAGNOSTICS: bool = !env!("CARGO_PKG_VERSION_PRE").is_empty();
+
 pub use framebuffer::SharedFramebuffer;
 pub use profile::{
     AudioMode, AuthenticationMode, ClipboardMode, ColorQuality, Connection, ConnectionKind,

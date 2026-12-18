@@ -237,6 +237,7 @@ pub struct SettingsIvars {
     swap_cmd_alt: Check,
     mac_shortcuts: Check,
     external_stt_paste: Check,
+    menu_search: Check,
     check_for_updates: Check,
     /// Launch-at-login. Not persisted in the document: the checkbox mirrors
     /// the system's `SMAppService` status.
@@ -814,9 +815,7 @@ impl SettingsController {
         content.addSubview(&conn_scroll);
         content.addSubview(&global_scroll);
         content.addSubview(&about_scroll);
-        self.ivars()
-            .workspaces
-            .get_or_init(|| self.build_workspaces(mtm, &content));
+        content.addSubview(&self.workspace_pane().view);
 
         *self.ivars().conn_pane.borrow_mut() = Some(conn_scroll);
         *self.ivars().global_pane.borrow_mut() = Some(global_scroll);
@@ -1450,80 +1449,101 @@ impl SettingsController {
             "Custom command:",
         );
         custom_label.setAlignment(NSTextAlignment::Right);
-        let custom = self.plain_text(mtm, parent, rect(gfield, 614.0, field_width, ROW_H));
+        let custom = self.plain_text(mtm, parent, rect(gfield, 614.0, field_width, ROW_H + 2.0));
         custom.setPlaceholderString(Some(&NSString::from_str("e.g. wezterm start -- {ssh}")));
         *self.ivars().custom.borrow_mut() = Some(custom);
-        self.help_text(mtm, parent, rect(gfield, 570.0, field_width, 34.0),
+        let ssh_help = rect(gfield, 570.0, field_width, 34.0);
+        self.help_text(mtm, parent, ssh_help,
             "Custom terminal only. Use {ssh} for the full SSH command,\nor {host}, {port} and {user} for individual values.");
 
-        self.global_heading(mtm, parent, 530.0, "RDP keyboard");
+        // Start each section below the last visible row, including its help text.
+        let section = |bottom: f64, title: &str| {
+            let y = bottom - 38.0;
+            self.global_heading(mtm, parent, y, title);
+            y - PITCH
+        };
+        let help = |row: f64, text: &str| {
+            let height = 16.0 * text.lines().count() as f64;
+            let bottom = row - 6.0 - height;
+            self.help_text(
+                mtm,
+                parent,
+                rect(gfield + 20.0, bottom, field_width - 20.0, height),
+                text,
+            );
+            bottom
+        };
+
+        let y = section(ssh_help.origin.y, "RDP keyboard");
         let swap = self.checkbox_fit(
             mtm,
             parent,
             gfield,
-            498.0,
+            y,
             "Swap Command (⌘) and Option (⌥)",
             sel!(globalChanged:),
         );
         *self.ivars().swap_cmd_alt.borrow_mut() = Some(swap);
-        self.help_text(mtm, parent, rect(gfield + 20.0, 460.0, field_width - 20.0, 32.0),
-            "⌘ sends Alt; ⌥ sends the Windows key.\nPlaces Alt next to the space bar, as on a PC keyboard.");
+        let bottom = help(y, "⌘ sends Alt; ⌥ sends the Windows key.\nPlaces Alt next to the space bar, as on a PC keyboard.");
+
+        let y = bottom - PITCH;
         let mac_shortcuts = self.checkbox_fit(
             mtm,
             parent,
             gfield,
-            416.0,
+            y,
             "Use ⌘ instead of Ctrl for common shortcuts",
             sel!(globalChanged:),
         );
         *self.ivars().mac_shortcuts.borrow_mut() = Some(mac_shortcuts);
-        self.help_text(mtm, parent, rect(gfield + 20.0, 352.0, field_width - 20.0, 54.0),
-            "Use ⌘C / ⌘V to copy and paste remotely, like on your Mac.\nAlso translates ⌘X, ⌘A, ⌘Z, ⌘F and ⌘W, including Shift.\nOther shortcuts and Hyper keep their normal mapping.");
+        let bottom = help(y, "Use ⌘C / ⌘V to copy and paste remotely, like on your Mac.\nAlso translates ⌘X, ⌘A, ⌘Z, ⌘F and ⌘W, including Shift.\nOther shortcuts and Hyper keep their normal mapping.");
 
-        self.global_heading(mtm, parent, 306.0, "Speech to text");
+        let y = section(bottom, "Speech to text");
         let external_stt_paste = self.checkbox_fit(
             mtm,
             parent,
             gfield,
-            274.0,
+            y,
             "Allow pasting from speech-to-text apps",
             sel!(globalChanged:),
         );
         *self.ivars().external_stt_paste.borrow_mut() = Some(external_stt_paste);
-        self.help_text(mtm, parent, rect(gfield + 20.0, 232.0, field_width - 20.0, 34.0),
-            "Transfers dictated text from the Mac clipboard into the active remote app.\nRequires clipboard access from Mac to remote.");
+        let bottom = help(y, "Transfers dictated text from the Mac clipboard into the active remote app.\nRequires clipboard access from Mac to remote.");
 
-        self.global_heading(mtm, parent, 186.0, "Startup");
+        let y = section(bottom, "Startup");
         let login = self.checkbox_fit(
             mtm,
             parent,
             gfield,
-            154.0,
+            y,
             "Open RDP123 at login",
             sel!(loginItemChanged:),
         );
-        if !crate::login_item::is_supported() {
-            login.setEnabled(false);
-            self.help_text(
-                mtm,
-                parent,
-                rect(gfield + 20.0, 126.0, field_width - 20.0, ROW_H),
-                "Requires macOS 13 or newer.",
-            );
-        }
+        login.setEnabled(crate::login_item::is_supported());
         *self.ivars().launch_at_login.borrow_mut() = Some(login);
 
+        let y = y - PITCH;
         let updates = self.checkbox_fit(
             mtm,
             parent,
             gfield,
-            96.0,
+            y,
             "Check for updates automatically",
             sel!(globalChanged:),
         );
         *self.ivars().check_for_updates.borrow_mut() = Some(updates);
-        self.help_text(mtm, parent, rect(gfield + 20.0, 54.0, field_width - 20.0, 34.0),
-            "Asks GitHub once a day whether a newer version exists.\nNothing about you or your connections is sent.");
+        let bottom = help(y, "Asks GitHub once a day whether a newer version exists.\nNothing about you or your connections is sent.");
+
+        let y = section(bottom, "Menu bar");
+        let search = self.checkbox_fit(
+            mtm,
+            parent,
+            gfield,
+            y,
+            "Show search when there are more than 10 connections",
+            sel!(globalChanged:),
+        );
+        *self.ivars().menu_search.borrow_mut() = Some(search);
     }
 
     // ---------- small control builders ----------
@@ -2492,6 +2512,7 @@ impl SettingsController {
         self.set_check(&iv.mac_shortcuts, mac_shortcuts);
         let external_stt_paste = iv.document.borrow().settings.external_stt_paste;
         self.set_check(&iv.external_stt_paste, external_stt_paste);
+        self.set_check(&iv.menu_search, iv.document.borrow().settings.menu_search);
         let check_for_updates = iv.document.borrow().settings.check_for_updates;
         self.set_check(&iv.check_for_updates, check_for_updates);
         // Reflect the system's login-item state, not a stored flag.
@@ -2801,6 +2822,7 @@ impl SettingsController {
         document.settings.swap_cmd_alt = self.check_on(&self.ivars().swap_cmd_alt);
         document.settings.mac_shortcuts = self.check_on(&self.ivars().mac_shortcuts);
         document.settings.external_stt_paste = self.check_on(&self.ivars().external_stt_paste);
+        document.settings.menu_search = self.check_on(&self.ivars().menu_search);
         document.settings.check_for_updates = self.check_on(&self.ivars().check_for_updates);
         if self.save_document(&mut document) {
             if let Some(field) = self.ivars().custom.borrow().as_ref() {

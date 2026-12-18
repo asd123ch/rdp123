@@ -13,8 +13,10 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSControlStateValueOn,
-    NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSMenu, NSMenuDelegate, NSMenuItem, NSSearchField, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength,
 };
+use objc2_app_kit::{NSControlTextEditingDelegate, NSSearchFieldDelegate, NSTextFieldDelegate};
 use objc2_foundation::{ns_string, NSNotification, NSObject, NSObjectProtocol, NSString};
 
 use rdp123_core::session::GatewayConfig;
@@ -26,6 +28,8 @@ use rdp123_core::{
 use crate::settings::SettingsController;
 use crate::ui;
 use crate::window::WindowController;
+mod menu_search;
+use menu_search::MenuSearch;
 
 #[derive(Debug, PartialEq, Eq)]
 enum TerminalSessionPresentation<'a> {
@@ -137,6 +141,7 @@ pub struct AppState {
     store: ProfileStore,
     /// Snapshot backing the current menu; menu tags index into this.
     connections: Vec<Connection>,
+    search: Option<MenuSearch>,
     status_item: Option<Retained<NSStatusItem>>,
     settings: Option<Retained<SettingsController>>,
     windows: HashMap<u64, Retained<WindowController>>,
@@ -182,6 +187,9 @@ define_class!(
             self.ivars().borrow_mut().status_item = Some(status);
 
             let store = self.ivars().borrow().store.clone();
+            let settings = SettingsController::new(mtm, store.clone());
+            self.ivars().borrow_mut().settings = Some(settings.clone());
+            settings.restore_workspaces();
             crate::updates::start(store);
         }
 
@@ -210,6 +218,20 @@ define_class!(
         fn menu_needs_update(&self, menu: &NSMenu) {
             let mtm = self.mtm();
             self.rebuild_menu(menu, mtm);
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for AppDelegate {}
+    unsafe impl NSSearchFieldDelegate for AppDelegate {}
+    unsafe impl NSControlTextEditingDelegate for AppDelegate {
+        #[unsafe(method(controlTextDidChange:))]
+        fn filter_menu(&self, notification: &NSNotification) {
+            let Some(field) = notification.object().and_then(|o| o.downcast::<NSSearchField>().ok()) else { return };
+            let state = self.ivars().borrow();
+            let Some(menu) = state.status_item.as_ref().and_then(|item| item.menu(self.mtm())) else { return };
+            if let Some(search) = &state.search {
+                search.filter(&menu, &field.stringValue().to_string());
+            }
         }
     }
 
@@ -293,6 +315,7 @@ impl AppDelegate {
         let state = AppState {
             store,
             connections: Vec::new(),
+            search: None,
             status_item: None,
             settings: None,
             windows: HashMap::new(),
@@ -306,7 +329,6 @@ impl AppDelegate {
 
     fn rebuild_menu(&self, menu: &NSMenu, mtm: MainThreadMarker) {
         menu.removeAllItems();
-
         let store = self.ivars().borrow().store.clone();
         let update = crate::updates::available()
             .filter(|_| crate::updates::automatic_checks_enabled(&store));
@@ -323,8 +345,8 @@ impl AppDelegate {
             menu.addItem(&NSMenuItem::separatorItem(mtm));
         }
 
-        let (connections, load_failed) = match store.load() {
-            Ok(connections) => (connections, false),
+        let (connections, search_enabled, load_failed) = match store.load_document() {
+            Ok(doc) => (doc.connections, doc.settings.menu_search, false),
             Err(error) => {
                 tracing::error!("could not load connections: {error:#}");
                 let item = unsafe {
@@ -337,23 +359,11 @@ impl AppDelegate {
                 };
                 item.setEnabled(false);
                 menu.addItem(&item);
-                (Vec::new(), true)
+                (Vec::new(), false, true)
             }
         };
 
-        if connections.is_empty() && !load_failed {
-            let empty = unsafe {
-                NSMenuItem::initWithTitle_action_keyEquivalent(
-                    NSMenuItem::alloc(mtm),
-                    &NSString::from_str("No connections — edit to add"),
-                    None,
-                    ns_string!(""),
-                )
-            };
-            empty.setEnabled(false);
-            menu.addItem(&empty);
-        }
-
+        let first = menu.numberOfItems();
         for (group, indices) in crate::groups::sections(&connections, []) {
             let submenu = if group.is_empty() {
                 None
@@ -394,6 +404,13 @@ impl AppDelegate {
         if let Some(settings) = self.ivars().borrow().settings.as_ref() {
             settings.add_workspace_menu(menu);
         }
+        if menu.numberOfItems() == first && !load_failed {
+            let empty = NSMenuItem::new(mtm);
+            empty.setTitle(ns_string!("No connections — edit to add"));
+            empty.setEnabled(false);
+            menu.addItem(&empty);
+        }
+        let search = MenuSearch::prepare(menu, first, &connections, search_enabled, self);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         let action = |title: &str, selector, tag| {
@@ -435,7 +452,9 @@ impl AppDelegate {
         unsafe { quit.setTarget(Some(target)) };
         menu.addItem(&quit);
 
-        self.ivars().borrow_mut().connections = connections;
+        let mut state = self.ivars().borrow_mut();
+        state.connections = connections;
+        state.search = search;
     }
 
     fn open_index(&self, index: usize) {
@@ -798,16 +817,7 @@ impl AppDelegate {
 
     fn show_settings(&self) -> Retained<SettingsController> {
         let mtm = self.mtm();
-        let existing = self.ivars().borrow().settings.clone();
-        let controller = match existing {
-            Some(c) => c,
-            None => {
-                let store = self.ivars().borrow().store.clone();
-                let c = SettingsController::new(mtm, store);
-                self.ivars().borrow_mut().settings = Some(c.clone());
-                c
-            }
-        };
+        let controller = current_settings().expect("settings initialised on launch");
         controller.show(mtm);
         NSApplication::sharedApplication(mtm).activate();
         controller

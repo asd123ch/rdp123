@@ -2,7 +2,7 @@ use super::*;
 use crate::{delegate, web_auth::WebAuthController};
 use dispatch2::DispatchQueue;
 use objc2_app_kit::{NSMenu, NSMenuItem};
-use rdp123_core::avd::{Account, Desktop, Launch, SignIn};
+use rdp123_core::avd::{Account, Desktop, Launch, SignIn, WorkspaceListing};
 
 const LOGIN: isize = -1;
 const REFRESH: isize = -2;
@@ -18,12 +18,15 @@ struct WorkspaceAccount {
     account: Account,
     label: String,
     desktops: Vec<Desktop>,
+    // None while startup discovery is pending.
+    empty_message: Option<&'static str>,
     first_tag: usize,
 }
 
 pub(super) struct Pane {
     pub(super) view: Retained<NSView>,
     login: Retained<NSButton>,
+    remember: Retained<NSButton>,
     refresh: Retained<NSButton>,
     remove: Retained<NSButton>,
     open: Retained<NSButton>,
@@ -39,18 +42,38 @@ pub(super) struct Pane {
 }
 
 enum Outcome {
+    Restored(Vec<Account>, bool),
+    Removed(usize),
     SignedIn(Account),
-    Desktops(usize, Vec<Desktop>),
+    Listing(usize, WorkspaceListing),
     Connect(Box<Launch>),
 }
 
 impl SettingsController {
-    pub(super) fn build_workspaces(&self, mtm: MainThreadMarker, content: &NSView) -> Pane {
+    pub(super) fn workspace_pane(&self) -> &Pane {
+        self.ivars()
+            .workspaces
+            .get_or_init(|| self.build_workspaces(self.mtm()))
+    }
+
+    pub fn restore_workspaces(&self) {
+        self.workspace_pane().work("Checking Keychain…", async {
+            let Ok(results) = Account::remembered() else {
+                return Ok(Outcome::Restored(Vec::new(), true));
+            };
+            let failed = results.iter().any(Result::is_err);
+            Ok(Outcome::Restored(
+                results.into_iter().flatten().collect(),
+                failed,
+            ))
+        });
+    }
+
+    fn build_workspaces(&self, mtm: MainThreadMarker) -> Pane {
         let view = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., W, CH));
-        content.addSubview(&view);
         self.global_heading(mtm, &view, 656., "Azure Virtual Desktop (Experimental)");
         for (y, text) in [
-            (623., "Add Microsoft work accounts to browse their desktops. Accounts stay in memory until you quit."),
+            (623., "Add a Microsoft work account to browse desktops. Remove Account also deletes its saved sign-in."),
             (340., "Open a signed Azure .rdp file with the selected account."),
             (225., "This preview supports full desktops with Microsoft Entra sign-in in Azure Public Cloud."),
             (202., "RemoteApps, clipboard, file transfer, audio and automatic reconnect are not available here."),
@@ -87,7 +110,19 @@ impl SettingsController {
         self.global_heading(mtm, &view, 459., "Workspace desktops");
         let picker = popup(42., 416., 572.);
         self.global_heading(mtm, &view, 370., "Connection file");
+        let remember = unsafe {
+            NSButton::checkboxWithTitle_target_action(
+                &NSString::from_str("Remember new accounts in Keychain"),
+                None,
+                None,
+                mtm,
+            )
+        };
+        remember.setFrame(rect(492., 535., 278., 28.));
+        remember.setState(NSControlStateValueOn);
+        view.addSubview(&remember);
         let pane = Pane {
+            remember,
             login: button(110., 535., 202., SIGN_IN, LOGIN),
             refresh: button(600., 576., 158., "Refresh", REFRESH),
             remove: button(320., 535., 162., "Remove Account", REMOVE),
@@ -134,7 +169,9 @@ impl SettingsController {
             let account = submenu(&azure, &entry.label);
             if entry.desktops.is_empty() {
                 let empty = NSMenuItem::new(self.mtm());
-                empty.setTitle(&NSString::from_str("No desktops available"));
+                empty.setTitle(&NSString::from_str(
+                    entry.empty_message.unwrap_or("Loading workspaces…"),
+                ));
                 empty.setEnabled(false);
                 account.addItem(&empty);
             }
@@ -170,18 +207,18 @@ impl SettingsController {
             return;
         }
         if tag == REMOVE {
-            if pane.accounts.borrow().get(selected as usize).is_none() {
+            let Some(account) = pane
+                .accounts
+                .borrow()
+                .get(selected as usize)
+                .map(|a| a.account.clone())
+            else {
                 return;
-            }
-            pane.generation.set(pane.generation.get() + 1);
-            pane.accounts.borrow_mut().remove(selected as usize);
-            pane.account_picker.removeItemAtIndex(selected);
-            let count = pane.account_picker.numberOfItems();
-            if count > 0 {
-                pane.account_picker
-                    .selectItemAtIndex(selected.min(count - 1));
-            }
-            pane.show_selected();
+            };
+            pane.work("Removing account…", async move {
+                account.forget().await.map_err(|e| e.to_string())?;
+                Ok(Outcome::Removed(selected as usize))
+            });
             return;
         }
         let mtm = self.mtm();
@@ -198,6 +235,7 @@ impl SettingsController {
                 return;
             }
             pane.auth.replace(Some(auth));
+            let remember = pane.remember.state() == NSControlStateValueOn;
             let generation = pane.generation.get();
             pane.work("Waiting for Microsoft sign-in…", async move {
                 let result = tokio::time::timeout(std::time::Duration::from_secs(600), rx)
@@ -216,7 +254,7 @@ impl SettingsController {
                     }
                 });
                 sign_in
-                    .finish(result)
+                    .finish(result, remember)
                     .await
                     .map(Outcome::SignedIn)
                     .map_err(|e| e.to_string())
@@ -243,9 +281,9 @@ impl SettingsController {
         match tag {
             REFRESH => pane.work("Loading workspaces…", async move {
                 account
-                    .desktops()
+                    .workspace_listing()
                     .await
-                    .map(|desktops| Outcome::Desktops(index, desktops))
+                    .map(|listing| Outcome::Listing(index, listing))
                     .map_err(|e| e.to_string())
             }),
             FILE => {
@@ -287,18 +325,38 @@ impl SettingsController {
             auth.cancel();
         }
         match result {
+            Ok(Outcome::Restored(accounts, failed)) => {
+                for account in accounts {
+                    pane.add_account(account.clone(), true);
+                    pane.load_saved(account);
+                }
+                if pane.account_picker.numberOfItems() > 0 {
+                    pane.account_picker.selectItemAtIndex(0);
+                }
+                pane.show_selected();
+                if failed {
+                    let warning = self.label(self.mtm(), &pane.view, rect(44., 258., W - 88., 22.),
+                        "Some accounts could not be restored. Check Keychain access and restart RDP123.");
+                    warning.setTextColor(Some(&NSColor::systemRedColor()));
+                }
+            }
+            Ok(Outcome::Removed(index)) => {
+                pane.generation.set(pane.generation.get() + 1);
+                pane.accounts.borrow_mut().remove(index);
+                pane.account_picker.removeItemAtIndex(index as isize);
+                let count = pane.account_picker.numberOfItems();
+                if count > 0 {
+                    pane.account_picker
+                        .selectItemAtIndex((index as isize).min(count - 1));
+                }
+                pane.show_selected();
+            }
             Ok(Outcome::SignedIn(account)) => {
-                pane.add_account(account);
+                pane.add_account(account, false);
                 self.handle_workspace_action(REFRESH);
             }
-            Ok(Outcome::Desktops(index, desktops)) => {
-                // Never reuse a menu tag after refresh or removal.
-                let first = pane.next_tag.get();
-                pane.next_tag.set(first + desktops.len());
-                if let Some(entry) = pane.accounts.borrow_mut().get_mut(index) {
-                    entry.desktops = desktops;
-                    entry.first_tag = first;
-                }
+            Ok(Outcome::Listing(index, listing)) => {
+                pane.set_listing(index, Some(listing));
                 pane.show_selected();
             }
             Ok(Outcome::Connect(launch)) => {
@@ -306,7 +364,7 @@ impl SettingsController {
                 delegate::launch_desktop(*launch);
             }
             Err(message) => {
-                pane.update(false, "Could not complete the last request.");
+                pane.show_selected();
                 ui::show_error(self.mtm(), "Azure Virtual Desktop", &message);
             }
         }
@@ -314,6 +372,52 @@ impl SettingsController {
 }
 
 impl Pane {
+    fn set_listing(&self, index: usize, listing: Option<WorkspaceListing>) {
+        let (desktops, empty_message) = match listing {
+            Some(WorkspaceListing::NoWorkspaces) => {
+                (Vec::new(), "Signed in. No workspaces assigned.")
+            }
+            Some(WorkspaceListing::Desktops(items)) => (items, "Signed in. No desktops available."),
+            None => (
+                Vec::new(),
+                "Could not load desktops. Use Refresh in Workspaces",
+            ),
+        };
+        // Never reuse a menu tag after refresh or removal.
+        let mut accounts = self.accounts.borrow_mut();
+        let entry = &mut accounts[index];
+        entry.first_tag = self.next_tag.get();
+        self.next_tag.set(entry.first_tag + desktops.len());
+        entry.desktops = desktops;
+        entry.empty_message = Some(empty_message);
+    }
+
+    fn load_saved(&self, account: Account) {
+        std::thread::spawn(move || {
+            let listing =
+                run_worker(async { account.workspace_listing().await.map_err(|e| e.to_string()) })
+                    .ok();
+            DispatchQueue::main().exec_async(move || {
+                let Some(settings) = delegate::current_settings() else {
+                    return;
+                };
+                let pane = settings.workspace_pane();
+                let index =
+                    pane.accounts.borrow().iter().position(|a| {
+                        a.account.same_session(&account) && a.empty_message.is_none()
+                    });
+                if let Some(index) = index {
+                    pane.set_listing(index, listing);
+                    if !pane.busy.get()
+                        && pane.account_picker.indexOfSelectedItem() == index as isize
+                    {
+                        pane.show_selected();
+                    }
+                }
+            });
+        });
+    }
+
     fn desktop(&self, tag: isize) -> Option<Desktop> {
         let accounts = self.accounts.borrow();
         if tag == CONNECT {
@@ -350,15 +454,21 @@ impl Pane {
         }));
         self.login.setTag(if pending { SHOW_LOGIN } else { LOGIN });
         self.login.setEnabled(pending || !busy);
+        self.remember.setEnabled(!busy);
         self.remove.setEnabled(signed_in && !busy);
-        self.refresh.setEnabled(signed_in && !busy);
+        let loading = self
+            .accounts
+            .borrow()
+            .get(self.account_picker.indexOfSelectedItem() as usize)
+            .is_some_and(|a| a.empty_message.is_none());
+        self.refresh.setEnabled(signed_in && !busy && !loading);
         self.open.setEnabled(signed_in && !busy);
         let available = !busy && self.picker.indexOfSelectedItem() >= 0;
         self.picker.setEnabled(available);
         self.connect.setEnabled(available);
     }
 
-    fn add_account(&self, account: Account) {
+    fn add_account(&self, account: Account, restoring: bool) {
         let mut accounts = self.accounts.borrow_mut();
         let base = account.label().unwrap_or("Microsoft account");
         let mut label = base.to_owned();
@@ -375,6 +485,7 @@ impl Pane {
             account,
             label,
             desktops: Vec::new(),
+            empty_message: (!restoring).then_some("Select Refresh to load workspaces."),
             first_tag: 0,
         });
         drop(accounts);
@@ -397,13 +508,15 @@ impl Pane {
             )));
             self.picker.menu().unwrap().addItem(&item);
         }
-        if !entry.desktops.is_empty() {
+        if entry.desktops.is_empty() {
+            self.update(false, entry.empty_message.unwrap_or("Loading workspaces…"));
+        } else {
             self.picker.selectItemAtIndex(0);
+            self.update(
+                false,
+                &format!("Signed in. Available desktops: {}.", entry.desktops.len()),
+            );
         }
-        self.update(
-            false,
-            &format!("Signed in. Available desktops: {}.", entry.desktops.len()),
-        );
     }
 
     fn work(
@@ -414,11 +527,7 @@ impl Pane {
         self.update(true, status);
         let generation = self.generation.get();
         std::thread::spawn(move || {
-            let result = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| "Cannot start the workspace worker.".to_owned())
-                .and_then(|runtime| runtime.block_on(future));
+            let result = run_worker(future);
             DispatchQueue::main().exec_async(move || {
                 if let Some(settings) = delegate::current_settings() {
                     settings.completed(generation, result);
@@ -426,4 +535,14 @@ impl Pane {
             });
         });
     }
+}
+
+fn run_worker<T>(
+    future: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "Cannot start the workspace worker.".to_owned())?
+        .block_on(future)
 }

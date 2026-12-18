@@ -25,7 +25,7 @@ pub fn is_enabled() -> bool {
 /// Register or unregister the app as a login item.
 pub fn set_enabled(enable: bool) -> Result<(), String> {
     if !is_supported() {
-        return Err("Launch at login requires macOS 13 or newer.".to_string());
+        return Err("Launch at login is unavailable on this Mac.".to_string());
     }
     let service = unsafe { SMAppService::mainAppService() };
     let result = if enable {

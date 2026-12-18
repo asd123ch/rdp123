@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.7.20" src="https://img.shields.io/badge/version-0.7.20-2f81f7">
+  <img alt="Version 0.7.20-beta.7" src="https://img.shields.io/badge/version-0.7.20--beta.7-2f81f7">
   <a href="LICENSE"><img alt="GNU AGPL v3.0" src="https://img.shields.io/badge/license-AGPLv3-3da639"></a>
   <img alt="macOS 11 or newer" src="https://img.shields.io/badge/macOS-11%2B-black">
   <img alt="Rust 1.94 or newer" src="https://img.shields.io/badge/Rust-1.94%2B-b7410e">
@@ -138,6 +138,12 @@ clipboard, audio (Mac by default), authentication, passwords and reconnect.
 Wake on LAN uses the host's MAC address. **Keep session awake** sends an
 invisible key tap while idle and is off by default.
 
+**Menu bar (preview):** Search appears above 10 connections, counting saved
+RDP and SSH profiles and loaded Azure desktops across all accounts. Search by
+name, group, host, account or workspace. Results open directly, even for nested
+desktops. Turn search off in **Settings → Global → Menu bar**. Longer lists
+keep the first 20 items visible and put the rest under **More**.
+
 **Revert** discards edits. Switching profiles prompts for unsaved changes.
 Right-click a profile to **Duplicate** or **Delete** it. To delete several,
 Shift-click a range or ⌘-click individual profiles, then right-click the selection.
@@ -157,7 +163,9 @@ Invalid or incomplete sizes use **Fit to window**. Automatic gateway mode withou
 hostname imports as a direct connection. Enter any gateway username separately.
 
 For multiple files, review the checked connections and optionally choose or
-create a group. Invalid files are skipped. Duplicates are unchecked by default.
+create a group. Skipped files show a reason and don't block valid ones.
+Cancel or press Esc before importing to leave everything unchanged.
+Duplicates are unchecked by default.
 A shared PC username (e.g. `DOMAIN\user`) replaces the account on checked
 password profiles. An optional password is saved separately for each in macOS
 Keychain. Neither is applied to Microsoft Entra or RD Gateway sign-in.
@@ -176,15 +184,20 @@ profile names, host addresses and raw server messages.
 <summary><a name="azure-virtual-desktop-experimental"></a>Azure Virtual Desktop (experimental)</summary>
 
 Open **Settings → Workspaces → Add Account** for each Microsoft work account.
+In the preview, **Remember new accounts in Keychain** stores a separate
+refresh token per account and reloads its desktops at startup. Uncheck it
+before signing in for a session-only login. **Remove Account** deletes the
+local sign-in, not the Microsoft account.
 Use **Show Microsoft Sign-In** in Workspaces or the menu bar to return to a pending sign-in.
 Switch accounts without disconnecting open desktops. Choose a desktop and click
 **Connect**, or use **Azure Virtual Desktop → account → workspace** in the menu bar.
 **Refresh**, **Remove Account** and **Open Azure File** apply only to the selected
-account. Use **Open Azure File** for signed Azure `.rdp` files, not the regular importer.
+account. Prefer the workspace list for Azure Virtual Desktop. Use **Open Azure File**
+for signed Azure `.rdp` files instead of importing them as regular PCs.
 
 This preview targets full desktops with Microsoft Entra sign-in in Azure
 Public Cloud. It does not support RemoteApps, clipboard, file transfer,
-audio or automatic reconnect. Workspace tokens stay in memory. Sign in again after restarting RDP123.
+audio or automatic reconnect. Microsoft may require you to sign in again.
 
 </details>
 
@@ -301,6 +314,7 @@ No reboot is needed. See [Microsoft Q&A](https://learn.microsoft.com/en-us/answe
 - **Network:** No data goes to the developer. RDP connects directly or via
   the selected gateway. SSH uses the local client. Entra contacts
   `login.microsoftonline.com` for authentication and the RDP token.
+  Remembered workspaces contact Microsoft at startup to refresh the desktop list.
 - **Updates:** The optional daily request to `api.github.com` checks the
   latest release and sends only the app version in the user agent.
 - **Session data:** Clipboard and audio transfer only when enabled per connection.

@@ -3,7 +3,8 @@
 //! Secrets are keyed by `(SERVICE, account)` where `account` is a connection's
 //! stable id. `set_generic_password` is create-or-update in one call.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
+use security_framework::item::{ItemClass, ItemSearchOptions, Limit};
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
@@ -11,12 +12,57 @@ use zeroize::{Zeroize, Zeroizing};
 
 const SERVICE: &str = "ch.asd123.rdp123";
 const GATEWAY_SERVICE: &str = "ch.asd123.rdp123.rd-gateway";
+#[cfg(not(test))]
+const WORKSPACES: &str = "ch.asd123.rdp123.workspaces";
+#[cfg(test)]
+const WORKSPACES: &str = "ch.asd123.rdp123.test.workspaces";
 /// Service name used by builds before the bundle-identifier change; entries
 /// found under it are migrated on first read.
 const LEGACY_SERVICE: &str = "ch.rdp123.app";
 
 /// `errSecItemNotFound` from `<Security/SecBase.h>`: no matching Keychain item.
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+
+pub(crate) fn workspace_keys() -> Result<Vec<uuid::Uuid>> {
+    let items = ItemSearchOptions::new()
+        .class(ItemClass::generic_password())
+        .service(WORKSPACES)
+        .load_attributes(true)
+        .limit(Limit::All)
+        .search();
+    match items {
+        Ok(items) => items
+            .iter()
+            .map(|item| {
+                let attributes = item.simplify_dict().context("Invalid Keychain item.")?;
+                Ok(uuid::Uuid::parse_str(
+                    attributes.get("acct").context("Missing account key.")?,
+                )?)
+            })
+            .collect(),
+        Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn workspace_data(key: uuid::Uuid) -> Result<Zeroizing<Vec<u8>>> {
+    Ok(Zeroizing::new(get_generic_password(
+        WORKSPACES,
+        &key.to_string(),
+    )?))
+}
+
+pub(crate) fn save_workspace(key: uuid::Uuid, bytes: &[u8]) -> Result<()> {
+    Ok(set_generic_password(WORKSPACES, &key.to_string(), bytes)?)
+}
+
+pub(crate) fn delete_workspace(key: uuid::Uuid) -> Result<()> {
+    match delete_generic_password(WORKSPACES, &key.to_string()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
 
 /// Store or overwrite the password for `account`.
 ///

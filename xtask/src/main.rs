@@ -642,6 +642,10 @@ fn codesign(app: &Path) -> Result<()> {
 }
 
 fn info_plist() -> String {
+    let short = VERSION
+        .split_once('-')
+        .map_or(VERSION, |(version, _)| version);
+    let bundle = VERSION.replace("-beta.", "b");
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -652,8 +656,8 @@ fn info_plist() -> String {
     <key>CFBundleIdentifier</key><string>{BUNDLE_ID}</string>
     <key>CFBundleExecutable</key><string>{BIN_NAME}</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>{VERSION}</string>
-    <key>CFBundleVersion</key><string>{VERSION}</string>
+    <key>CFBundleShortVersionString</key><string>{short}</string>
+    <key>CFBundleVersion</key><string>{bundle}</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>LSUIElement</key><true/>

@@ -1363,8 +1363,6 @@ dependencies = [
 [[package]]
 name = "ironrdp-client"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61e8bbf5712bc8c38aff8a2ac220d2e8c858b47837e284a602278b05e63659f1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2935,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "rdp123-app"
-version = "0.7.20"
+version = "0.7.20-beta.7"
 dependencies = [
  "block2",
  "dispatch2",
@@ -2958,7 +2956,7 @@ dependencies = [
 
 [[package]]
 name = "rdp123-core"
-version = "0.7.20"
+version = "0.7.20-beta.7"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -4617,7 +4615,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.7.20"
+version = "0.7.20-beta.7"
 dependencies = [
  "anyhow",
 ]

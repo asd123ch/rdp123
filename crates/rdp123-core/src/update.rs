@@ -78,12 +78,27 @@ fn parse_version(version: &str) -> Result<(u64, u64, u64)> {
 }
 
 fn is_newer(candidate: &str, current: &str) -> Result<bool> {
-    Ok(parse_version(candidate)? > parse_version(current)?)
+    // GitHub's latest release endpoint only returns stable versions.
+    let (base, beta) = match current.split_once("-beta.") {
+        Some((base, n)) if n.parse::<u8>().is_ok_and(|v| v > 0) => (base, true),
+        _ => (current, false),
+    };
+    let latest = parse_version(candidate)?;
+    let installed = parse_version(base)?;
+    Ok(latest > installed || (beta && latest == installed))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beta_updates_to_the_same_stable_version_but_not_an_older_release() {
+        assert!(!is_newer("v0.7.16", "0.7.20-beta.6").unwrap());
+        assert!(is_newer("v0.7.20", "0.7.20-beta.6").unwrap());
+        assert!(is_newer("v0.7.21", "0.7.20-beta.6").unwrap());
+        assert!(is_newer("v0.7.20", "0.7.20-beta.").is_err());
+    }
 
     #[test]
     fn compares_versions_numerically() {

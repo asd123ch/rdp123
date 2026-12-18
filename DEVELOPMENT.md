@@ -21,6 +21,10 @@ UI never speaks RDP.
 
 Microsoft Entra login uses the system WebKit framework only while authenticating.
 
+Prerelease versions (e.g. `0.7.20-beta.6`) show unknown gateway field names and
+numeric Microsoft and AVD error references. Stable versions omit these extra
+diagnostics. Never share file contents or sign-in responses.
+
 ### Rendering
 
 The first frame after idle is presented immediately. Frame bursts are coalesced

@@ -218,17 +218,15 @@ impl SettingsController {
         });
 
         let alert = NSAlert::new(mtm);
-        alert.setMessageText(&NSString::from_str(&format!(
-            "Review {} connections",
-            files.len()
-        )));
-        alert.setInformativeText(&NSString::from_str(
-            "Check the destinations before importing. File signatures are not verified. Passwords in files are never imported."
-        ));
-        let import = alert.addButtonWithTitle(&NSString::from_str("Import Selected"));
-        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
         let width = 540.;
-        let list_y = if has_gateway { 164. } else { 134. };
+        let available = files.len() - failed;
+        let list_y = if available == 0 {
+            0.
+        } else if has_gateway {
+            164.
+        } else {
+            134.
+        };
         let height = (files.len() as f64 * 44.).clamp(88., 220.);
         let view = NSView::initWithFrame(
             NSView::alloc(mtm),
@@ -239,6 +237,26 @@ impl SettingsController {
         scroll.setHasVerticalScroller(true);
         scroll.setBorderType(NSBorderType::BezelBorder);
         let rows = self.import_rows(&scroll, files);
+        if rows.is_empty() {
+            alert.setMessageText(&NSString::from_str("No connections to import"));
+            alert.setInformativeText(&NSString::from_str("None of the selected files could be imported. Check the reasons below. Nothing was saved."));
+            alert.setAccessoryView(Some(&scroll));
+            alert
+                .addButtonWithTitle(&NSString::from_str("Close"))
+                .setKeyEquivalent(&NSString::from_str("\u{1b}"));
+            alert.runModal();
+            return;
+        }
+        alert.setMessageText(&NSString::from_str(&format!(
+            "Review {available} available connections"
+        )));
+        alert.setInformativeText(&NSString::from_str(
+            "Only checked connections will be imported. Verify the destinations. File signatures are not verified. Passwords in files are never imported."
+        ));
+        let import = alert.addButtonWithTitle(&NSString::from_str("Import Selected"));
+        alert
+            .addButtonWithTitle(&NSString::from_str("Cancel"))
+            .setKeyEquivalent(&NSString::from_str("\u{1b}"));
         view.addSubview(&scroll);
 
         let fields = self.import_fields(&view, list_y, has_gateway, rows, import);
@@ -275,13 +293,16 @@ impl SettingsController {
             mtm,
             &view,
             rect(224., list_y + height + 5., width - 224., 22.),
-            &format!("{failed} invalid   ·   Duplicates unchecked by default"),
+            &format!("{failed} skipped   ·   Duplicates unchecked by default"),
         );
         selection.refresh(true);
         alert.setAccessoryView(Some(&view));
         while alert.runModal() == 1000 {
             let selected: Vec<_> = selection.selected().cloned().collect();
             let count = selected.len();
+            if count == 0 {
+                break;
+            }
             let password = Zeroizing::new(if state.password.isEnabled() {
                 state.password.stringValue().to_string()
             } else {

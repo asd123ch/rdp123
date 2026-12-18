@@ -52,6 +52,7 @@ url.workspace = true
 cpal = "0.18"
 
 [dev-dependencies]
+ironrdp-client = { workspace = true, features = ["__test"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 ironrdp-mstsgu = { workspace = true, features = ["test-support"] }
 futures-util = "0.3"

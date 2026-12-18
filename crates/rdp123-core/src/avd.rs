@@ -1,5 +1,5 @@
-//! Experimental public-cloud Azure Virtual Desktop. Accounts and launch files
-//! belong to the current app process, never to the saved connections document.
+//! Experimental public-cloud Azure Virtual Desktop. Only remembered refresh
+//! credentials go to Keychain, never to the saved connections document.
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{ensure, Context, Result};
@@ -20,7 +20,8 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 use crate::rdsaad::{
     authorization_code, random_state, AUTHORIZE_ENDPOINT, CLIENT_ID, REDIRECT_URI, TOKEN_ENDPOINT,
 };
-use crate::{profile, rdp_file};
+use crate::{profile, rdp_file, secrets};
+use uuid::Uuid;
 
 const SCOPE: &str = "https://www.wvd.microsoft.com/.default offline_access openid profile";
 const SIGN_IN_AGAIN: &str = "Azure sign-in expired or was refused. Sign in again under Workspaces.";
@@ -50,7 +51,7 @@ impl SignIn {
         Ok((Self { state, verifier }, url.into(), REDIRECT_URI.into()))
     }
 
-    pub async fn finish(self, redirect: String) -> Result<Account> {
+    pub async fn finish(self, redirect: String, remember: bool) -> Result<Account> {
         let code = Zeroizing::new(
             authorization_code(&redirect, &self.state)
                 .map_err(|_| anyhow::anyhow!("Microsoft sign-in cancelled or invalid."))?,
@@ -66,18 +67,26 @@ impl SignIn {
             ],
         )
         .await?;
-        let refresh = tokens
-            .refresh_token
-            .take()
-            .filter(|s| !s.is_empty())
-            .context(SIGN_IN_AGAIN)?;
+        let refresh = Zeroizing::new(
+            tokens
+                .refresh_token
+                .take()
+                .filter(|s| !s.is_empty())
+                .context(SIGN_IN_AGAIN)?,
+        );
+        let label = tokens
+            .id_token
+            .as_deref()
+            .and_then(username_hint)
+            .or_else(|| username_hint(&tokens.access_token));
+        let key = remember.then(Uuid::new_v4);
+        if let Some(key) = key {
+            save_credentials(key, label.as_deref(), &refresh)?;
+        }
         Ok(Account(Arc::new(Tokens {
-            label: tokens
-                .id_token
-                .as_deref()
-                .and_then(username_hint)
-                .or_else(|| username_hint(&tokens.access_token)),
-            refresh: Mutex::new(Zeroizing::new(refresh)),
+            key,
+            label,
+            refresh: Mutex::new(Some(refresh)),
             first: Mutex::new(Some(Zeroizing::new(std::mem::take(
                 &mut tokens.access_token,
             )))),
@@ -106,7 +115,25 @@ async fn token_request(endpoint: &str, pairs: &[(&str, &str)]) -> Result<Respons
         .send()
         .await
         .context("Cannot reach Microsoft sign-in.")?;
-    ensure!(response.status().is_success(), SIGN_IN_AGAIN);
+    if !response.status().is_success() {
+        if crate::BETA_DIAGNOSTICS {
+            let status = response.status().as_u16();
+            let step = if pairs.iter().any(|(k, _)| *k == "refresh_token") {
+                "refresh"
+            } else {
+                "sign-in"
+            };
+            let code = response
+                .json::<MicrosoftError>()
+                .await
+                .ok()
+                .and_then(|e| e.error_codes.first().copied())
+                .map(|n| format!(", AADSTS{n}"))
+                .unwrap_or_default();
+            anyhow::bail!("Microsoft {step} failed (HTTP {status}{code}). {SIGN_IN_AGAIN}");
+        }
+        anyhow::bail!(SIGN_IN_AGAIN);
+    }
     let response: Response = response
         .json()
         .await
@@ -115,11 +142,22 @@ async fn token_request(endpoint: &str, pairs: &[(&str, &str)]) -> Result<Respons
     Ok(response)
 }
 
-// IronRDP's default OAuth provider writes a JSON refresh-token cache. Reuse the
-// Mac sign-in instead and keep rotating refresh tokens only in memory.
+#[derive(Deserialize)]
+struct MicrosoftError {
+    error_codes: Vec<u32>,
+}
+
+fn save_credentials(key: Uuid, label: Option<&str>, refresh: &str) -> Result<()> {
+    let bytes = Zeroizing::new(serde_json::to_vec(&(label, refresh))?);
+    secrets::save_workspace(key, &bytes).context(
+        "Cannot save Microsoft sign-in to Keychain. Check access or add without remembering.",
+    )
+}
+
 struct Tokens {
+    key: Option<Uuid>,
     label: Option<String>,
-    refresh: Mutex<Zeroizing<String>>,
+    refresh: Mutex<Option<Zeroizing<String>>>,
     first: Mutex<Option<Zeroizing<String>>>,
 }
 
@@ -139,7 +177,8 @@ fn token_endpoint(authority: &str) -> Result<String> {
 
 impl Tokens {
     async fn exchange(&self, endpoint: &str, scope: &str, proof: Option<&str>) -> Result<String> {
-        let mut refresh = self.refresh.lock().await;
+        let mut guard = self.refresh.lock().await;
+        let refresh = guard.as_mut().context(SIGN_IN_AGAIN)?;
         let mut fields = vec![
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh.as_str()),
@@ -151,6 +190,9 @@ impl Tokens {
         let mut tokens = token_request(endpoint, &fields).await?;
         if let Some(next) = tokens.refresh_token.take().filter(|s| !s.is_empty()) {
             *refresh = Zeroizing::new(next);
+            if let Some(key) = self.key {
+                save_credentials(key, self.label.as_deref(), refresh)?;
+            }
         }
         Ok(std::mem::take(&mut tokens.access_token))
     }
@@ -230,6 +272,11 @@ fn username_hint(token: &str) -> Option<String> {
 #[derive(Clone)]
 pub struct Account(Arc<Tokens>);
 
+pub enum WorkspaceListing {
+    NoWorkspaces,
+    Desktops(Vec<Desktop>),
+}
+
 #[derive(Clone)]
 pub struct Desktop {
     pub workspace: String,
@@ -246,6 +293,18 @@ enum Source {
 
 fn workspace_error(action: &str, error: cloud::Error) -> anyhow::Error {
     match error {
+        cloud::Error::AvdHttpStatus(status, code) => {
+            let reason = match code {
+                "INCOMPATIBLE_CLIENT_VERSION" => "Microsoft rejected the client version.",
+                "INVALID_TOKEN" | "UNAUTHORIZED" => "Sign in again under Workspaces.",
+                "ACCESS_DENIED" => "Microsoft denied access to this account.",
+                "TOO_MANY_REQUESTS" => "Try again later.",
+                _ => "Microsoft rejected the request.",
+            };
+            anyhow::Error::new(error).context(format!(
+                "Could not {action} (HTTP {status}, {code}). {reason}"
+            ))
+        }
         cloud::Error::HttpStatus(status) => {
             anyhow::Error::new(error).context(format!("Could not {action} (HTTP {status})."))
         }
@@ -254,6 +313,39 @@ fn workspace_error(action: &str, error: cloud::Error) -> anyhow::Error {
 }
 
 impl Account {
+    pub fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn remembered() -> Result<Vec<Result<Self>>> {
+        Ok(secrets::workspace_keys()?
+            .into_iter()
+            .map(|key| Self::restore(key, &secrets::workspace_data(key)?))
+            .collect())
+    }
+
+    fn restore(key: Uuid, data: &[u8]) -> Result<Self> {
+        let (label, refresh): (Option<String>, &str) = serde_json::from_slice(data)?;
+        ensure!(!refresh.is_empty(), SIGN_IN_AGAIN);
+        Ok(Self(Arc::new(Tokens {
+            key: Some(key),
+            label,
+            refresh: Mutex::new(Some(Zeroizing::new(refresh.to_owned()))),
+            first: Mutex::new(None),
+        })))
+    }
+
+    // Serialise deletion with rotation so a late token cannot recreate the item.
+    pub async fn forget(&self) -> Result<()> {
+        let mut guard = self.0.refresh.lock().await;
+        if let Some(key) = self.0.key {
+            secrets::delete_workspace(key).context("Cannot remove the account from Keychain.")?;
+        }
+        *guard = None;
+        self.0.first.lock().await.take();
+        Ok(())
+    }
+
     /// For display only. Distinct sessions can have the same username.
     pub fn label(&self) -> Option<&str> {
         self.0.label.as_deref()
@@ -269,7 +361,7 @@ impl Account {
             .map(Zeroizing::new)
     }
 
-    pub async fn desktops(&self) -> Result<Vec<Desktop>> {
+    pub async fn workspace_listing(&self) -> Result<WorkspaceListing> {
         let client = CloudPcClient::new()?;
         let url = Url::parse("https://rdweb.wvd.microsoft.com/api/arm/feeddiscovery")?;
         let token = self.bearer().await?;
@@ -278,6 +370,9 @@ impl Account {
             .await
             .map_err(|e| workspace_error("find your workspaces", e))?;
         ensure!(feeds.len() <= 128, "Too many Azure workspace feeds.");
+        if feeds.is_empty() {
+            return Ok(WorkspaceListing::NoWorkspaces);
+        }
         let mut desktops = Vec::new();
         for sub in feeds {
             let feed = client
@@ -306,7 +401,7 @@ impl Account {
             }
         }
         desktops.sort_by(|a, b| (&a.workspace, &a.name).cmp(&(&b.workspace, &b.name)));
-        Ok(desktops)
+        Ok(WorkspaceListing::Desktops(desktops))
     }
 
     pub fn open_file(&self, reader: impl std::io::Read) -> Result<Launch> {
@@ -432,8 +527,9 @@ mod tests {
 
     fn account() -> Account {
         Account(Arc::new(Tokens {
+            key: None,
             label: Some("shared@example.invalid".into()),
-            refresh: Mutex::new(Zeroizing::new(String::new())),
+            refresh: Mutex::new(Some(Zeroizing::new(String::new()))),
             first: Mutex::new(None),
         }))
     }
@@ -447,6 +543,65 @@ mod tests {
         );
         assert_eq!(username_hint(&jwt(r#"{"upn":"bad\nlabel"}"#)), None);
         assert_eq!(username_hint("opaque"), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "uses a dedicated test service in the local macOS Keychain"]
+    async fn workspace_keychain_round_trip() -> Result<()> {
+        struct Cleanup(Uuid);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = secrets::delete_workspace(self.0);
+            }
+        }
+        let a = Cleanup(Uuid::new_v4());
+        let b = Cleanup(Uuid::new_v4());
+        save_credentials(a.0, Some("same"), "initial")?;
+        save_credentials(b.0, Some("same"), "other")?;
+        save_credentials(a.0, Some("same"), "rotated")?;
+        let accounts = Account::remembered()?
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let selected = accounts.iter().find(|v| v.0.key == Some(a.0)).unwrap();
+        assert_eq!(
+            selected.0.refresh.lock().await.as_ref().unwrap().as_str(),
+            "rotated"
+        );
+        selected.forget().await?;
+        let keys = secrets::workspace_keys()?;
+        assert!(!keys.contains(&a.0));
+        assert!(keys.contains(&b.0));
+        secrets::delete_workspace(b.0)?;
+        assert!(!secrets::workspace_keys()?.contains(&b.0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restored_accounts_keep_separate_credentials_and_no_access_token() {
+        let data = br#"["same@example.invalid","refresh"]"#;
+        let a = Account::restore(Uuid::new_v4(), data).unwrap();
+        let b = Account::restore(Uuid::new_v4(), data).unwrap();
+        assert!(a.same_session(&a.clone()));
+        assert!(!a.same_session(&b));
+        assert_eq!(a.label(), b.label());
+        assert_ne!(a.0.key, b.0.key);
+        assert!(a.0.first.lock().await.is_none());
+        assert_eq!(
+            a.0.refresh.lock().await.as_ref().unwrap().as_str(),
+            "refresh"
+        );
+        assert!(Account::restore(Uuid::new_v4(), br#"[null,""]"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn forgetting_revokes_existing_handles_before_another_token_request() {
+        let account = account();
+        let other = account.clone();
+        account.forget().await.unwrap();
+        assert_eq!(
+            other.bearer().await.err().unwrap().to_string(),
+            SIGN_IN_AGAIN
+        );
     }
 
     #[tokio::test]
@@ -470,6 +625,12 @@ mod tests {
 
     #[test]
     fn workspace_http_errors_identify_the_failed_step_and_status() {
+        let rejection = workspace_error(
+            "find your workspaces",
+            cloud::Error::AvdHttpStatus(400, "INCOMPATIBLE_CLIENT_VERSION"),
+        );
+        assert_eq!(rejection.to_string(),
+            "Could not find your workspaces (HTTP 400, INCOMPATIBLE_CLIENT_VERSION). Microsoft rejected the client version.");
         let error = workspace_error(
             "download the desktop connection file",
             cloud::Error::HttpStatus(400),

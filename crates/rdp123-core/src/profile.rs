@@ -546,6 +546,8 @@ pub struct Settings {
     /// enabled, RDP123 synchronizes the clipboard before sending remote Ctrl+V.
     #[serde(default)]
     pub external_stt_paste: bool,
+    #[serde(default = "default_true")]
+    pub menu_search: bool,
     /// For `TerminalKind::Custom`: a shell command line where `{ssh}` is
     /// replaced by the `ssh …` invocation (also `{host}`, `{port}`, `{user}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -562,6 +564,7 @@ impl Default for Settings {
             swap_cmd_alt: false,
             mac_shortcuts: false,
             external_stt_paste: false,
+            menu_search: true,
             custom_terminal: None,
             check_for_updates: true,
         }
@@ -1303,6 +1306,19 @@ mod tests {
         assert_eq!(
             document.connections[0].rdp.authentication,
             AuthenticationMode::Password
+        );
+    }
+
+    #[test]
+    fn menu_search_defaults_on_and_can_be_disabled() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.menu_search && Settings::default().menu_search);
+        settings.menu_search = false;
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert!(
+            !serde_json::from_str::<Settings>(&saved)
+                .unwrap()
+                .menu_search
         );
     }
 

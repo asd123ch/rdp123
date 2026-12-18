@@ -83,6 +83,20 @@ pub(crate) fn properties(text: &str) -> Result<BTreeMap<String, (&str, &str)>> {
 pub fn import(reader: impl Read) -> Result<Import> {
     let text = read_text(reader)?;
     let mut fields = properties(&text)?;
+    let value = |key: &str| fields.get(key).map_or("", |(_, v)| *v);
+    let gateway = value("gatewayhostname").split(':').next().unwrap_or("");
+    if value("resourceprovider").eq_ignore_ascii_case("arm")
+        || !value("armpath").is_empty()
+        || !value("wvd endpoint pool").is_empty()
+        || gateway
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+            .ends_with(".wvd.microsoft.com")
+    {
+        bail!(
+            "Azure Virtual Desktop: use Settings → Workspaces or Open Azure File for signed files."
+        );
+    }
     let mut get = |key: &str, ty: &str| -> Result<Option<&str>> {
         match fields.remove(key) {
             Some((t, v)) if t.eq_ignore_ascii_case(ty) => Ok(Some(v)),
@@ -160,22 +174,33 @@ pub fn import(reader: impl Read) -> Result<Import> {
                 password_policy: PasswordPolicy::AlwaysAsk,
             });
         }
-        _ => bail!("Cannot safely import this RD Gateway policy. Set up the gateway manually."),
+        (Some("1"), "") => bail!("RD Gateway is required but gatewayhostname is empty."),
+        _ => {
+            bail!("Cannot safely import gatewayusagemethod with this gateway. Set it up manually.")
+        }
     }
     if let Some((kind, value)) = fields.get("gatewaybrokeringtype") {
         ensure!(
-            *kind == "i" && *value == "0",
-            "RD Gateway brokering is not supported."
+            kind.eq_ignore_ascii_case("i") && *value == "0",
+            "Unsupported gatewaybrokeringtype. For Azure desktops use Settings → Workspaces."
         );
     }
-    for key in fields.keys() {
+    for (key, (kind, value)) in &fields {
         if key.starts_with("gateway")
+            // Empty string placeholders on direct exports cannot supply a gateway or a token.
+            && !(server.is_empty() && kind.eq_ignore_ascii_case("s") && value.is_empty())
             && !matches!(
                 key.as_str(),
-                "gatewaycredentialssource" | "gatewayprofileusagemethod" | "gatewaybrokeringtype"
+                "gatewaycredentialssource" | "gatewaycredentialsource" | "gatewayprofileusagemethod" | "gatewaybrokeringtype"
             )
         {
-            bail!("Unsupported RD Gateway settings. Configure this connection manually.");
+            if key == "gatewayaccesstoken" {
+                bail!("Cannot import gatewayaccesstoken. Configure the gateway manually.");
+            }
+            if crate::BETA_DIAGNOSTICS {
+                bail!("Unsupported RD Gateway field: {key}. Configure the connection manually.");
+            }
+            bail!("Unknown RD Gateway field. Configure the connection manually.");
         }
         ignored.push(key.clone());
     }
@@ -237,6 +262,46 @@ mod tests {
         assert!(!valid.size_fallback);
         assert_eq!(valid.connection.rdp.resolution_mode, ResolutionMode::Fixed);
         assert_eq!(valid.connection.rdp.resolution, Some((200, 8192)));
+    }
+
+    #[test]
+    fn gateway_export_placeholders_are_not_active_settings() {
+        let base = "full address:s:pc.example\ngatewayusagemethod:i:2\ngatewayhostname:s:\ngatewaybrokeringtype:i:0\n";
+        for key in ["gatewayaccesstoken", "gatewayextension"] {
+            let input = format!("{base}{key}:s:\n");
+            assert!(import(input.as_bytes())
+                .unwrap()
+                .connection
+                .rdp
+                .gateway
+                .is_none());
+            let input = format!("{base}{key}:s:private-data\n");
+            let message = import(input.as_bytes()).err().unwrap().to_string();
+            assert!(!message.contains("private-data"));
+            assert_eq!(
+                message.contains(key),
+                crate::BETA_DIAGNOSTICS || key == "gatewayaccesstoken"
+            );
+        }
+    }
+
+    #[test]
+    fn cloud_files_are_never_imported_as_direct_connections() {
+        for property in [
+            "resourceprovider:s:ARM",
+            "armpath:s:/pool",
+            "wvd endpoint pool:s:pool",
+            "gatewayhostname:s:rdgateway.wvd.microsoft.com",
+        ] {
+            let input = format!("full address:s:pool.example\n{property}");
+            assert!(import(input.as_bytes())
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Workspaces"));
+        }
+        let direct = b"full address:s:azure.example\nenablerdsaadauth:i:1\narmpath:s:\ngatewaybrokeringtype:i:0";
+        assert!(import(&direct[..]).is_ok());
     }
 
     #[test]

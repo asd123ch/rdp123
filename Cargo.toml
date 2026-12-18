@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.20"
+version = "0.7.20-beta.7"
 edition = "2021"
 rust-version = "1.94"
 license = "AGPL-3.0-only"
@@ -117,6 +117,7 @@ panic = "abort"
 strip = true
 
 [patch.crates-io]
+ironrdp-client = { path = "vendor/ironrdp-client" }
 ironrdp-mstsgu = { path = "vendor/ironrdp-mstsgu" }
 ironrdp-connector = { path = "vendor/ironrdp-connector" }
 ironrdp-dvc = { path = "vendor/ironrdp-dvc" }
