@@ -123,6 +123,19 @@ impl SessionWindow {
     }
 }
 
+// A copy started in the foreground may finish after switching to Finder.
+// A new Mac copy or focusing another remote session supersedes it.
+thread_local! {
+    static REMOTE_COPY: Cell<Option<(u64, isize)>> = const { Cell::new(None) };
+}
+
+fn accept_copy(pending: &Cell<Option<(u64, isize)>>, id: u64, count: isize) -> bool {
+    if pending.get().is_some_and(|(owner, _)| owner == id) {
+        return pending.take() == Some((id, count));
+    }
+    false
+}
+
 impl ClipboardChangeTracker {
     fn is_pending(&self, change_count: isize) -> bool {
         self.delivered_change_count != Some(change_count)
@@ -205,6 +218,9 @@ define_class!(
 
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _notification: &NSNotification) {
+            if REMOTE_COPY.get().is_some_and(|(id, _)| id != self.ivars().window_id.get()) {
+                REMOTE_COPY.set(None);
+            }
             // Synchronize before the user can type ⌘V. The periodic timer is
             // only a fallback for changes made while this window stays active.
             self.poll_clipboard_impl();
@@ -752,9 +768,27 @@ impl WindowController {
         }
     }
 
-    /// Write remote clipboard text locally without triggering our own poll.
+    pub fn clipboard_requested(&self) {
+        let id = self.ivars().window_id.get();
+        if self.is_key_window() && self.ivars().clipboard_mode.get().allow_remote_to_local() {
+            REMOTE_COPY.set(Some((id, NSPasteboard::generalPasteboard().changeCount())));
+        } else if REMOTE_COPY.get().is_some_and(|(owner, _)| owner == id) {
+            REMOTE_COPY.set(None);
+        }
+    }
+
+    fn accept_remote_copy(&self) -> bool {
+        REMOTE_COPY.with(|pending| {
+            accept_copy(
+                pending,
+                self.ivars().window_id.get(),
+                NSPasteboard::generalPasteboard().changeCount(),
+            )
+        })
+    }
+
     pub fn set_clipboard(&self, text: &str) {
-        if !self.ivars().clipboard_mode.get().allow_remote_to_local() {
+        if !self.accept_remote_copy() {
             return;
         }
         self.ivars().file_offer_owner.borrow_mut().take();
@@ -833,10 +867,10 @@ impl WindowController {
     }
 
     pub fn offer_remote_files(&self, offer: rdp123_core::session::RemoteFileOffer) {
-        self.ivars().file_offer_owner.borrow_mut().take();
-        if !self.ivars().clipboard_mode.get().allow_remote_to_local() || offer.is_empty() {
+        if !self.accept_remote_copy() || offer.is_empty() {
             return;
         }
+        self.ivars().file_offer_owner.borrow_mut().take();
         // Do not offer the previous selection while the new owner is starting.
         let change = NSPasteboard::generalPasteboard().clearContents();
         self.ivars()
@@ -875,14 +909,7 @@ impl WindowController {
         if !self.ivars().clipboard_mode.get().allow_local_to_remote() {
             return;
         }
-        let is_key = self
-            .ivars()
-            .window
-            .borrow()
-            .as_ref()
-            .map(|w| w.isKeyWindow())
-            .unwrap_or(false);
-        if !is_key {
+        if !self.is_key_window() {
             return;
         }
         let pasteboard = NSPasteboard::generalPasteboard();
@@ -996,6 +1023,17 @@ fn pasteboard_file_paths(pasteboard: &NSPasteboard) -> Vec<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::ClipboardChangeTracker;
+
+    #[test]
+    fn pending_copy_only_accepts_its_owner_once_and_never_overwrites_newer_content() {
+        let pending = std::cell::Cell::new(Some((1, 10)));
+        assert!(!super::accept_copy(&pending, 2, 10));
+        assert!(super::accept_copy(&pending, 1, 10));
+        assert!(!super::accept_copy(&pending, 1, 10));
+        pending.set(Some((2, 20)));
+        assert!(!super::accept_copy(&pending, 2, 21));
+        assert_eq!(pending.get(), None);
+    }
 
     #[test]
     fn image_only_pasteboard_withdraws_finder_file_and_text_offers() {

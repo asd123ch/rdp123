@@ -79,12 +79,15 @@ const W: f64 = 800.0;
 const H: f64 = 760.0;
 const CH: f64 = 716.0; // container height (below the segmented control)
 const SEG_H: f64 = 24.0;
-const FORM_H: f64 = 1040.0 + PITCH;
+const FORM_H: f64 = 1040.0 + PITCH + CHECKBOX_PITCH;
 const EDIT_TOP: f64 = FORM_H - 32.0;
 const FORM_X: f64 = 16.0;
 const LABEL_W: f64 = 144.0;
 const FIELD_X: f64 = 172.0;
-const FIELD_W: f64 = 350.0;
+const LIST_W: f64 = 230.0;
+const FORM_LEFT: f64 = LIST_W + 32.0;
+const FORM_WIDTH: f64 = W - FORM_LEFT - 16.0;
+const FIELD_W: f64 = FORM_WIDTH - FIELD_X - 40.0;
 const ROW_H: f64 = 22.0;
 const PITCH: f64 = 32.0;
 const CHECKBOX_PITCH: f64 = 28.0;
@@ -137,6 +140,17 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
 
 fn index_of<T: PartialEq>(items: &[T], value: &T) -> isize {
     items.iter().position(|v| v == value).unwrap_or(0) as isize
+}
+
+fn target_changed(before: &Connection, after: &Connection) -> bool {
+    before.kind != after.kind
+        || !before.host.eq_ignore_ascii_case(&after.host)
+        || before.port != after.port
+        || before.username != after.username
+        || before.domain != after.domain
+        || before.rdp.authentication != after.rdp.authentication
+        || before.rdp.administrative_session != after.rdp.administrative_session
+        || before.rdp.gateway != after.rdp.gateway
 }
 
 fn saved_gateway_account(connection: &Connection) -> Option<String> {
@@ -194,7 +208,7 @@ pub struct SettingsIvars {
 
     // Common (RDP + SSH)
     name: Field,
-    group: Field,
+    group: Popup,
     kind: Popup,
     host: Field,
     port: Field,
@@ -225,6 +239,7 @@ pub struct SettingsIvars {
     wake_mac: Field,
     compression: Check,
     fullscreen: Check,
+    administrative_session: Check,
     remember_size: Check,
     audio: Popup,
     graphics: Popup,
@@ -406,7 +421,7 @@ define_class!(
 
     impl SettingsController {
         #[unsafe(method(newGroup:))]
-        fn new_group(&self, _sender: &NSMenuItem) {
+        fn new_group(&self, _sender: &AnyObject) {
             let mtm = self.mtm();
             let alert = NSAlert::new(mtm);
             alert.setMessageText(&NSString::from_str("New Group"));
@@ -1002,8 +1017,10 @@ impl SettingsController {
     }
 
     fn build_connection_pane(&self, mtm: MainThreadMarker, parent: &NSView) {
-        let search =
-            NSSearchField::initWithFrame(NSSearchField::alloc(mtm), rect(16., CH - 34., 190., 24.));
+        let search = NSSearchField::initWithFrame(
+            NSSearchField::alloc(mtm),
+            rect(16., CH - 34., LIST_W, 24.),
+        );
         search.setPlaceholderString(Some(objc2_foundation::ns_string!("Name, group or host")));
         search.setSendsSearchStringImmediately(true);
         unsafe {
@@ -1012,21 +1029,32 @@ impl SettingsController {
         }
         parent.addSubview(&search);
         *self.ivars().search.borrow_mut() = Some(search);
+        let button_width = (LIST_W - 6.) / 2.;
         self.button_ret(
             mtm,
             parent,
-            rect(16., 50., 190., 26.),
-            "Import .rdp…",
+            rect(16., 50., button_width, 26.),
+            "Import .rdp",
             sel!(importConnection:),
+        )
+        .setToolTip(Some(&NSString::from_str("Import one or more .rdp files")));
+        self.button_ret(
+            mtm,
+            parent,
+            rect(22. + button_width, 50., button_width, 26.),
+            "Add Group",
+            sel!(newGroup:),
         );
         let scroll = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
-            rect(16.0, 84.0, 190.0, CH - 126.0),
+            rect(16.0, 84.0, LIST_W, CH - 126.0),
         );
         scroll.setHasVerticalScroller(true);
         scroll.setBorderType(NSBorderType::BezelBorder);
-        let table =
-            NSTableView::initWithFrame(NSTableView::alloc(mtm), rect(0.0, 0.0, 188.0, CH - 128.0));
+        let table = NSTableView::initWithFrame(
+            NSTableView::alloc(mtm),
+            rect(0.0, 0.0, LIST_W - 2., CH - 128.0),
+        );
         let column = NSTableColumn::initWithIdentifier(
             NSTableColumn::alloc(mtm),
             &NSString::from_str("name"),
@@ -1037,7 +1065,7 @@ impl SettingsController {
         table.setToolTip(Some(objc2_foundation::ns_string!(
             "Clear the search and save or revert edits to drag connections into order."
         )));
-        column.setWidth(184.0);
+        column.setWidth(LIST_W - 6.);
         column.setEditable(false);
         let menu = NSMenu::new(mtm);
         table.setAllowsMultipleSelection(true);
@@ -1077,7 +1105,7 @@ impl SettingsController {
         let duplicate = self.button_ret(
             mtm,
             parent,
-            rect(96.0, 16.0, 110.0, 26.0),
+            rect(96.0, 16.0, LIST_W - 80., 26.0),
             "Duplicate",
             sel!(duplicateConnection:),
         );
@@ -1111,7 +1139,7 @@ impl SettingsController {
         let empty = self.label(
             mtm,
             parent,
-            rect(238.0, CH / 2.0, W - 254.0, ROW_H),
+            rect(FORM_LEFT + FORM_X, CH / 2.0, FORM_WIDTH - FORM_X, ROW_H),
             "No connection selected — click + to add one.",
         );
         empty.setAlignment(NSTextAlignment::Center);
@@ -1120,13 +1148,13 @@ impl SettingsController {
 
         let form_scroll = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
-            rect(222.0, 56.0, W - 238.0, CH - 64.0),
+            rect(FORM_LEFT, 56.0, FORM_WIDTH, CH - 64.0),
         );
         form_scroll.setBorderType(NSBorderType::NoBorder);
         form_scroll.setHasVerticalScroller(true);
         form_scroll.setAutohidesScrollers(true);
         form_scroll.setDrawsBackground(false);
-        let form = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, W - 238.0, FORM_H));
+        let form = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, FORM_WIDTH, FORM_H));
         form_scroll.setDocumentView(Some(&form));
         parent.addSubview(&form_scroll);
         form.scrollPoint(CGPoint::new(0.0, FORM_H - (CH - 64.0)));
@@ -1140,12 +1168,8 @@ impl SettingsController {
         let name = self.text_row_g(mtm, parent, &mut y, "Name:", &mut common);
         name.setPlaceholderString(Some(&NSString::from_str("Office PC")));
         *self.ivars().name.borrow_mut() = Some(name);
-        let group = self.text_row_g(mtm, parent, &mut y, "Group:", &mut common);
-        group.setPlaceholderString(Some(&NSString::from_str("Optional group name")));
-        group.setToolTip(Some(&NSString::from_str(
-            "Use the same name to group connections. Clear it to ungroup.",
-        )));
-        *self.ivars().group.borrow_mut() = Some(group);
+        *self.ivars().group.borrow_mut() =
+            Some(self.popup_row_g(mtm, parent, &mut y, "Group:", &[], dirty, &mut common));
         *self.ivars().kind.borrow_mut() = Some(self.popup_row_g(
             mtm,
             parent,
@@ -1322,6 +1346,13 @@ impl SettingsController {
             &mut rdp,
         ));
         self.header_g(mtm, parent, &mut yr, "Session", &mut rdp);
+        let admin = self.checkbox_fit(mtm, parent, FIELD_X, yr, "Connect to admin session", dirty);
+        admin.setToolTip(Some(&NSString::from_str(
+            "Request a Windows Server administration session (mstsc /admin). This does not grant administrator rights.",
+        )));
+        rdp.push(unsafe { Retained::cast_unchecked(admin.clone()) });
+        *self.ivars().administrative_session.borrow_mut() = Some(admin);
+        yr -= CHECKBOX_PITCH;
         let re = self.checkbox_fit(mtm, parent, FIELD_X, yr, "Reconnect automatically", dirty);
         rdp.push(unsafe { Retained::cast_unchecked(re.clone()) });
         *self.ivars().reconnect.borrow_mut() = Some(re);
@@ -1808,6 +1839,36 @@ impl SettingsController {
         item
     }
 
+    fn selected_group(&self) -> String {
+        self.ivars()
+            .group
+            .borrow()
+            .as_ref()
+            .filter(|p| p.indexOfSelectedItem() > 0)
+            .and_then(|p| p.titleOfSelectedItem())
+            .map(|title| title.to_string())
+            .unwrap_or_default()
+    }
+
+    fn update_groups(&self, selected: &str) {
+        let iv = self.ivars();
+        let popup = iv.group.borrow();
+        let Some(popup) = popup.as_ref() else { return };
+        let doc = iv.document.borrow();
+        popup.removeAllItems();
+        popup.addItemWithTitle(&NSString::from_str("Ungrouped"));
+        for (name, _) in groups::sections(&doc.connections, doc.groups.iter().map(String::as_str)) {
+            if !name.is_empty() {
+                popup.addItemWithTitle(&NSString::from_str(name));
+            }
+        }
+        popup.selectItemAtIndex(0);
+        if !selected.is_empty() {
+            popup.selectItemWithTitle(&NSString::from_str(selected));
+        }
+        popup.setEnabled(popup.numberOfItems() > 1);
+    }
+
     fn save_groups(&self, mut doc: Document, name: &str) {
         if !self.save_document(&mut doc) {
             return;
@@ -1815,6 +1876,7 @@ impl SettingsController {
         let iv = self.ivars();
         *iv.document.borrow_mut() = doc;
         iv.collapsed.borrow_mut().remove(name);
+        self.update_groups(&self.selected_group());
         self.clear_search();
         // Do not repopulate the editor: the selected profile may have unsaved changes.
         if iv.selected.get() < 0 {
@@ -1835,6 +1897,15 @@ impl SettingsController {
     }
 
     fn save_document(&self, document: &mut Document) -> bool {
+        self.save_with_passwords(document, None, None)
+    }
+
+    fn save_with_passwords(
+        &self,
+        document: &mut Document,
+        pc: Option<(&str, &str)>,
+        gateway: Option<(&str, &str)>,
+    ) -> bool {
         let Some(store) = self.ivars().store.borrow().as_ref().cloned() else {
             ui::show_error(
                 self.mtm(),
@@ -1843,7 +1914,10 @@ impl SettingsController {
             );
             return false;
         };
-        match store.save_settings_document(&self.ivars().document.borrow(), document) {
+        let result = secrets::save_with_credentials(pc, gateway, || {
+            store.save_settings_document(&self.ivars().document.borrow(), document)
+        });
+        match result {
             Ok(merged) => {
                 let original = self.ivars().document.borrow();
                 if let Some(before) = original
@@ -1900,7 +1974,7 @@ impl SettingsController {
             [path] => path,
             _ => {
                 if self.confirm_discard_ok() {
-                    self.import_batch(&paths);
+                    self.import_batch(paths);
                 }
                 return;
             }
@@ -1917,6 +1991,9 @@ impl SettingsController {
         );
         if imported.size_fallback {
             message.push_str("\n\nThe desktop size is invalid or incomplete. Resolution was set to Fit to window.");
+        }
+        if imported.connection.rdp.administrative_session {
+            message.push_str("\n\nThis connection requests an admin session.");
         }
         if imported.connection.rdp.gateway.is_some() {
             message.push_str(
@@ -1940,6 +2017,20 @@ impl SettingsController {
     }
 
     pub fn review(&self, connection: Connection) {
+        if self
+            .ivars()
+            .window
+            .borrow()
+            .as_ref()
+            .is_some_and(|w| w.attachedSheet().is_some())
+        {
+            ui::show_error(
+                self.mtm(),
+                "Import in progress",
+                "Finish the current import before opening another file.",
+            );
+            return;
+        }
         if self
             .ivars()
             .draft
@@ -2434,6 +2525,24 @@ impl SettingsController {
             .unwrap_or_default()
     }
 
+    fn read_number<T: std::str::FromStr>(&self, field: &Field, label: &str) -> Option<T> {
+        match self.read_field(field).trim().parse() {
+            Ok(value) => Some(value),
+            Err(_) => {
+                ui::show_error(
+                    self.mtm(),
+                    "Invalid connection",
+                    &format!("{label} must be a valid number."),
+                );
+                None
+            }
+        }
+    }
+
+    fn selected_option<T: Copy>(&self, popup: &Popup, items: &[T]) -> T {
+        items[self.popup_index(popup).clamp(0, items.len() as isize - 1) as usize]
+    }
+
     fn set_popup(&self, popup: &Popup, index: isize) {
         if let Some(p) = popup.borrow().as_ref() {
             p.selectItemAtIndex(index);
@@ -2490,31 +2599,23 @@ impl SettingsController {
         }
 
         // Global settings.
-        let (term_idx, custom) = {
-            let doc = iv.document.borrow();
-            let idx = TerminalKind::ALL
-                .iter()
-                .position(|k| *k == doc.settings.terminal)
-                .unwrap_or(0);
-            (
-                idx as isize,
-                doc.settings.custom_terminal.clone().unwrap_or_default(),
-            )
-        };
-        self.set_popup(&iv.terminal, term_idx);
-        self.set_field(&iv.custom, &custom);
+        let settings = iv.document.borrow().settings.clone();
+        self.set_popup(
+            &iv.terminal,
+            index_of(&TerminalKind::ALL, &settings.terminal),
+        );
+        self.set_field(
+            &iv.custom,
+            settings.custom_terminal.as_deref().unwrap_or_default(),
+        );
         if let Some(field) = iv.custom.borrow().as_ref() {
-            field.setEnabled(iv.document.borrow().settings.terminal == TerminalKind::Custom);
+            field.setEnabled(settings.terminal == TerminalKind::Custom);
         }
-        let swap_cmd_alt = iv.document.borrow().settings.swap_cmd_alt;
-        self.set_check(&iv.swap_cmd_alt, swap_cmd_alt);
-        let mac_shortcuts = iv.document.borrow().settings.mac_shortcuts;
-        self.set_check(&iv.mac_shortcuts, mac_shortcuts);
-        let external_stt_paste = iv.document.borrow().settings.external_stt_paste;
-        self.set_check(&iv.external_stt_paste, external_stt_paste);
-        self.set_check(&iv.menu_search, iv.document.borrow().settings.menu_search);
-        let check_for_updates = iv.document.borrow().settings.check_for_updates;
-        self.set_check(&iv.check_for_updates, check_for_updates);
+        self.set_check(&iv.swap_cmd_alt, settings.swap_cmd_alt);
+        self.set_check(&iv.mac_shortcuts, settings.mac_shortcuts);
+        self.set_check(&iv.external_stt_paste, settings.external_stt_paste);
+        self.set_check(&iv.menu_search, settings.menu_search);
+        self.set_check(&iv.check_for_updates, settings.check_for_updates);
         // Reflect the system's login-item state, not a stored flag.
         self.set_check(&iv.launch_at_login, crate::login_item::is_enabled());
 
@@ -2539,7 +2640,7 @@ impl SettingsController {
         self.set_secure(&iv.gateway_password, "");
         if let Some(c) = conn {
             self.set_field(&iv.name, &c.name);
-            self.set_field(&iv.group, &c.group);
+            self.update_groups(&c.group);
             self.set_field(&iv.host, &c.host);
             self.set_field(&iv.port, &c.port.to_string());
             self.set_field(&iv.user, &c.username);
@@ -2568,15 +2669,14 @@ impl SettingsController {
             self.set_field(&iv.wake_mac, c.rdp.wake_mac.as_deref().unwrap_or(""));
             self.set_check(&iv.compression, c.rdp.compression);
             self.set_check(&iv.fullscreen, c.rdp.fullscreen);
+            self.set_check(&iv.administrative_session, c.rdp.administrative_session);
             self.set_check(&iv.remember_size, c.rdp.remember_size);
             self.set_popup(&iv.audio, index_of(&AUDIO, &c.rdp.audio));
             self.set_popup(&iv.graphics, index_of(&GRAPHICS, &c.rdp.graphics));
             self.set_check(&iv.reconnect, c.rdp.reconnect);
             self.set_check(&iv.keep_alive, c.rdp.keep_alive);
         } else {
-            for f in [
-                &iv.name, &iv.group, &iv.host, &iv.port, &iv.user, &iv.domain,
-            ] {
+            for f in [&iv.name, &iv.host, &iv.port, &iv.user, &iv.domain] {
                 self.set_field(f, "");
             }
             self.set_secure(&iv.password, "");
@@ -2597,35 +2697,20 @@ impl SettingsController {
             return false;
         }
         let iv = self.ivars();
-        let name = self.read_field(&iv.name).trim().to_string();
-        let host = self.read_field(&iv.host).trim().to_string();
-        let port = match parse_number::<u16>("Port", &self.read_field(&iv.port)) {
-            Ok(value) if value > 0 => value,
-            Ok(_) => {
-                ui::show_error(
-                    self.mtm(),
-                    "Invalid connection",
-                    "Port must be between 1 and 65535.",
-                );
-                return false;
-            }
-            Err(message) => {
-                ui::show_error(self.mtm(), "Invalid connection", &message);
-                return false;
-            }
+        let Some(port) = self.read_number::<u16>(&iv.port, "Port") else {
+            return false;
         };
-        let user = self.read_field(&iv.user).trim().to_string();
-        let domain = self.read_field(&iv.domain).trim().to_string();
-        let res_w = self.read_field(&iv.res_w);
-        let res_h = self.read_field(&iv.res_h);
-        let rate =
-            match parse_number::<u32>("Maximum attempts per minute", &self.read_field(&iv.rate)) {
-                Ok(value) => value,
-                Err(message) => {
-                    ui::show_error(self.mtm(), "Invalid connection", &message);
-                    return false;
-                }
-            };
+        if port == 0 {
+            ui::show_error(
+                self.mtm(),
+                "Invalid connection",
+                "Port must be between 1 and 65535.",
+            );
+            return false;
+        }
+        let Some(rate) = self.read_number(&iv.rate, "Maximum attempts per minute") else {
+            return false;
+        };
         let wake_mac = {
             let raw = self.read_field(&iv.wake_mac).trim().to_string();
             if raw.is_empty() {
@@ -2646,21 +2731,7 @@ impl SettingsController {
         } else {
             ConnectionKind::Rdp
         };
-        let color = COLOR[self.popup_index(&iv.color).clamp(0, 1) as usize];
-        let clip = CLIP[self.popup_index(&iv.clipboard).clamp(0, 3) as usize];
-        let scaling = SCALING[self.popup_index(&iv.scaling).clamp(0, 4) as usize];
-        let res_mode = RESMODE[self.popup_index(&iv.res_mode).clamp(0, 1) as usize];
-        let pw_policy = PWPOLICY[self.popup_index(&iv.pw_policy).clamp(0, 1) as usize];
-        let authentication =
-            AUTHENTICATION[self.popup_index(&iv.authentication).clamp(0, 1) as usize];
-        let compression = self.check_on(&iv.compression);
-        let fullscreen = self.check_on(&iv.fullscreen);
-        let remember_size = self.check_on(&iv.remember_size);
-        let audio = AUDIO[self.popup_index(&iv.audio).clamp(0, 2) as usize];
-        let graphics = GRAPHICS[self.popup_index(&iv.graphics).clamp(0, 1) as usize];
-        let reconnect = self.check_on(&iv.reconnect);
-        let keep_alive = self.check_on(&iv.keep_alive);
-        let password = self.read_secure(&iv.password);
+        let authentication = self.selected_option(&iv.authentication, &AUTHENTICATION);
 
         let mut document = iv.document.borrow().clone();
         let new_profile = iv.draft.borrow().is_some();
@@ -2697,140 +2768,129 @@ impl SettingsController {
                 },
             }
         });
-        connection.name = name;
-        connection.group = self.read_field(&iv.group).trim().to_owned();
+        connection.name = self.read_field(&iv.name).trim().to_string();
+        connection.group = self.selected_group();
         connection.kind = kind;
-        connection.host = host;
+        connection.host = self.read_field(&iv.host).trim().to_string();
         connection.port = port;
-        connection.username = user;
+        connection.username = self.read_field(&iv.user).trim().to_string();
+        let domain = self.read_field(&iv.domain).trim().to_string();
         connection.domain = if authentication == AuthenticationMode::EntraWeb || domain.is_empty() {
             None
         } else {
             Some(domain)
         };
-        connection.rdp.color_quality = color;
-        connection.rdp.authentication = authentication;
-        connection.rdp.clipboard = clip;
-        connection.rdp.scaling = scaling;
-        connection.rdp.resolution_mode = res_mode;
-        connection.rdp.resolution = if res_mode == ResolutionMode::Fixed {
-            let width = match parse_number::<u16>("Fixed width", &res_w) {
-                Ok(value) => value,
-                Err(message) => {
-                    ui::show_error(self.mtm(), "Invalid connection", &message);
-                    return false;
-                }
+        let rdp = &mut connection.rdp;
+        rdp.color_quality = self.selected_option(&iv.color, &COLOR);
+        rdp.authentication = authentication;
+        rdp.clipboard = self.selected_option(&iv.clipboard, &CLIP);
+        rdp.scaling = self.selected_option(&iv.scaling, &SCALING);
+        rdp.resolution_mode = self.selected_option(&iv.res_mode, &RESMODE);
+        rdp.resolution = if rdp.resolution_mode == ResolutionMode::Fixed {
+            let Some(width) = self.read_number(&iv.res_w, "Fixed width") else {
+                return false;
             };
-            let height = match parse_number::<u16>("Fixed height", &res_h) {
-                Ok(value) => value,
-                Err(message) => {
-                    ui::show_error(self.mtm(), "Invalid connection", &message);
-                    return false;
-                }
+            let Some(height) = self.read_number(&iv.res_h, "Fixed height") else {
+                return false;
             };
             Some((width, height))
         } else {
             None
         };
-        connection.rdp.reconnect_per_minute = rate;
-        connection.rdp.wake_mac = wake_mac;
-        connection.rdp.compression = compression;
-        connection.rdp.fullscreen = fullscreen;
-        connection.rdp.remember_size = remember_size;
-        connection.rdp.audio = audio;
-        connection.rdp.graphics = graphics;
-        connection.rdp.reconnect = reconnect;
-        connection.rdp.keep_alive = keep_alive;
-        connection.rdp.password_policy = pw_policy;
+        rdp.reconnect_per_minute = rate;
+        rdp.wake_mac = wake_mac;
+        rdp.compression = self.check_on(&iv.compression);
+        rdp.fullscreen = self.check_on(&iv.fullscreen);
+        rdp.administrative_session =
+            kind == ConnectionKind::Rdp && self.check_on(&iv.administrative_session);
+        rdp.remember_size = self.check_on(&iv.remember_size);
+        rdp.audio = self.selected_option(&iv.audio, &AUDIO);
+        rdp.graphics = self.selected_option(&iv.graphics, &GRAPHICS);
+        rdp.reconnect = self.check_on(&iv.reconnect);
+        rdp.keep_alive = self.check_on(&iv.keep_alive);
+        rdp.password_policy = self.selected_option(&iv.pw_policy, &PWPOLICY);
         if let Err(error) = connection.validate() {
             ui::show_error(self.mtm(), "Invalid connection", &format!("{error:#}"));
+            return false;
+        }
+        if !new_profile
+            && crate::delegate::session_open(&connection.id)
+            && target_changed(&iv.document.borrow().connections[row as usize], connection)
+        {
+            ui::show_error(self.mtm(), "Connection in use",
+                "Close the remote session before changing its server, account, gateway or sign-in mode.");
             return false;
         }
         let connection_id = connection.id.clone();
         let gateway_account = saved_gateway_account(connection);
         let saved_group = connection.group.clone();
-
-        if !self.save_document(&mut document) {
+        let password = zeroize::Zeroizing::new(self.read_secure(&iv.password));
+        let gateway_password = zeroize::Zeroizing::new(self.read_secure(&iv.gateway_password));
+        let pc = (connection.rdp.authentication == AuthenticationMode::Password
+            && connection.rdp.password_policy == PasswordPolicy::Remember)
+            .then_some((connection_id.as_str(), password.as_str()));
+        let gateway = gateway_account
+            .as_deref()
+            .map(|account| (account, gateway_password.as_str()));
+        if !self.save_with_passwords(&mut document, pc, gateway) {
             return false;
         }
         let saved = &document.connections[row as usize];
         let remember_password = saved.rdp.authentication == AuthenticationMode::Password
             && saved.rdp.password_policy == PasswordPolicy::Remember;
-        if previous_gateway_account != gateway_account {
-            if let Some(old) = previous_gateway_account {
-                if let Err(error) = secrets::delete_gateway_password(&old) {
-                    ui::show_error(
-                        self.mtm(),
-                        "Could not remove previous gateway password",
-                        &format!("{error:#}"),
-                    );
-                    return false;
-                }
-            }
-        }
         *iv.document.borrow_mut() = document;
         iv.draft.take();
         iv.collapsed.borrow_mut().remove(&saved_group);
         self.update_visibility();
-        if let Some(account) = gateway_account {
-            let password = self.read_secure(&iv.gateway_password);
-            if !password.is_empty() {
-                if let Err(error) = secrets::store_gateway_password(&account, &password) {
-                    ui::show_error(
-                        self.mtm(),
-                        "Could not save gateway password",
-                        &format!("{error:#}"),
-                    );
-                    return false;
+        self.set_secure(&iv.gateway_password, "");
+        self.set_secure(&iv.password, "");
+
+        let mut errors = Vec::new();
+        if previous_gateway_account != gateway_account {
+            if let Some(old) = previous_gateway_account {
+                if let Err(error) = secrets::delete_gateway_password(&old) {
+                    errors.push(format!("RD Gateway: {error:#}"));
                 }
             }
         }
-        self.set_secure(&iv.gateway_password, "");
-        let password_result = if !remember_password && !new_profile {
-            secrets::delete_password(&connection_id)
-        } else if remember_password && !password.is_empty() {
-            secrets::store_password(&connection_id, &password)
-        } else {
-            Ok(())
-        };
-        if let Err(error) = password_result {
+        if !remember_password && !new_profile {
+            if let Err(error) = secrets::delete_password(&connection_id) {
+                errors.push(format!("PC: {error:#}"));
+            }
+        }
+        if !errors.is_empty() {
             ui::show_error(
                 self.mtm(),
-                "Could not update saved password",
-                &format!("{error:#}"),
+                "Connection saved, but old passwords could not be removed",
+                &errors.join("\n"),
             );
-            return false;
         }
-        self.set_secure(&iv.password, "");
         true
     }
 
     /// Global settings are simple and auto-save on change.
     fn save_global(&self) {
-        if self.ivars().loading.get() {
+        let iv = self.ivars();
+        if iv.loading.get() {
             return;
         }
-        let mut document = self.ivars().document.borrow().clone();
-        let ti = self.popup_index(&self.ivars().terminal).max(0) as usize;
-        document.settings.terminal = TerminalKind::ALL.get(ti).copied().unwrap_or_default();
-        let custom = self.read_field(&self.ivars().custom);
-        document.settings.custom_terminal = if custom.trim().is_empty() {
-            None
-        } else {
-            Some(custom)
-        };
-        document.settings.swap_cmd_alt = self.check_on(&self.ivars().swap_cmd_alt);
-        document.settings.mac_shortcuts = self.check_on(&self.ivars().mac_shortcuts);
-        document.settings.external_stt_paste = self.check_on(&self.ivars().external_stt_paste);
-        document.settings.menu_search = self.check_on(&self.ivars().menu_search);
-        document.settings.check_for_updates = self.check_on(&self.ivars().check_for_updates);
+        let mut document = iv.document.borrow().clone();
+        let settings = &mut document.settings;
+        let ti = self.popup_index(&iv.terminal).max(0) as usize;
+        settings.terminal = TerminalKind::ALL.get(ti).copied().unwrap_or_default();
+        let custom = self.read_field(&iv.custom);
+        settings.custom_terminal = (!custom.trim().is_empty()).then_some(custom);
+        settings.swap_cmd_alt = self.check_on(&iv.swap_cmd_alt);
+        settings.mac_shortcuts = self.check_on(&iv.mac_shortcuts);
+        settings.external_stt_paste = self.check_on(&iv.external_stt_paste);
+        settings.menu_search = self.check_on(&iv.menu_search);
+        settings.check_for_updates = self.check_on(&iv.check_for_updates);
         if self.save_document(&mut document) {
-            if let Some(field) = self.ivars().custom.borrow().as_ref() {
+            if let Some(field) = iv.custom.borrow().as_ref() {
                 field.setEnabled(document.settings.terminal == TerminalKind::Custom);
             }
-            crate::delegate::set_external_stt_paste_enabled(document.settings.external_stt_paste);
-            crate::delegate::set_mac_shortcuts_enabled(document.settings.mac_shortcuts);
-            *self.ivars().document.borrow_mut() = document;
+            crate::delegate::apply_input_settings(&document.settings);
+            *iv.document.borrow_mut() = document;
         }
     }
 
@@ -2854,18 +2914,26 @@ impl SettingsController {
     }
 }
 
-fn parse_number<T>(label: &str, value: &str) -> Result<T, String>
-where
-    T: std::str::FromStr,
-{
-    value
-        .trim()
-        .parse()
-        .map_err(|_| format!("{label} must be a valid number."))
-}
-
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn active_session_allows_renaming_but_not_retargeting() {
+        use super::{target_changed, Connection, ConnectionKind};
+        let original = Connection::new("Server", ConnectionKind::Rdp);
+        let mut edited = original.clone();
+        edited.name = "Renamed".into();
+        edited.group = "Team".into();
+        assert!(!target_changed(&original, &edited));
+        edited.host = "different.example".into();
+        assert!(target_changed(&original, &edited));
+        edited = original.clone();
+        edited.username = "another".into();
+        assert!(target_changed(&original, &edited));
+        edited = original.clone();
+        edited.rdp.administrative_session = true;
+        assert!(target_changed(&original, &edited));
+    }
+
     #[test]
     fn filtering_and_reordering_preserve_profile_identity() {
         use super::*;

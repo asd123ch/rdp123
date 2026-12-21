@@ -1,6 +1,6 @@
 # IronRDP Connector
 
-RDP123 uses the published 0.13.0 sources with smart-card support behind
+RDP123 uses the published 0.14.0 sources with smart-card support behind
 the optional `scard` feature. Entra and EGFX negotiation use the upstream
 implementations. Without `scard`, the smart-card credential variant remains
 uninhabited so that `ironrdp-client` can match it without pulling in a card backend.

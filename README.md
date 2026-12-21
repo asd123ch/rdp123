@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.7.20-beta.7" src="https://img.shields.io/badge/version-0.7.20--beta.7-2f81f7">
+  <img alt="Version 0.7.20-beta.16" src="https://img.shields.io/badge/version-0.7.20--beta.16-2f81f7">
   <a href="LICENSE"><img alt="GNU AGPL v3.0" src="https://img.shields.io/badge/license-AGPLv3-3da639"></a>
   <img alt="macOS 11 or newer" src="https://img.shields.io/badge/macOS-11%2B-black">
   <img alt="Rust 1.94 or newer" src="https://img.shields.io/badge/Rust-1.94%2B-b7410e">
@@ -101,7 +101,7 @@ repeated Keychain and Local Network prompts.
 3. Select the connection from the menu. Verify the server key before signing
    in. Entra opens Microsoft sign-in and MFA.
 
-Open RDP sessions show a checkmark even while reconnecting. Select one to
+Open RDP sessions show a dot even while reconnecting. Select one to
 bring its window forward, or use **Duplicate** for a second session with the
 same settings. Right-click the Dock icon to list sessions and see which is active.
 
@@ -137,12 +137,14 @@ Profiles control display, colour depth, scaling, graphics, compression,
 clipboard, audio (Mac by default), authentication, passwords and reconnect.
 Wake on LAN uses the host's MAC address. **Keep session awake** sends an
 invisible key tap while idle and is off by default.
+**Connect to admin session** requests a Windows Server administration session
+(`mstsc /admin`). It does not grant administrator rights.
 
-**Menu bar (preview):** Search appears above 10 connections, counting saved
-RDP and SSH profiles and loaded Azure desktops across all accounts. Search by
-name, group, host, account or workspace. Results open directly, even for nested
-desktops. Turn search off in **Settings → Global → Menu bar**. Longer lists
-keep the first 20 items visible and put the rest under **More**.
+**Menu bar:** With more than 10 connections, type to search RDP, SSH and loaded
+Azure desktops by name, group, host, account or workspace. Use ↑/↓ to select a
+match and Return to open it. Esc clears the search, then closes the menu.
+The filter resets after 15 minutes without opening the menu. Disable search in
+**Settings → Global → Menu bar**. Lists show 20 items, then **More**.
 
 **Revert** discards edits. Switching profiles prompts for unsaved changes.
 Right-click a profile to **Duplicate** or **Delete** it. To delete several,
@@ -150,14 +152,13 @@ Shift-click a range or ⌘-click individual profiles, then right-click the selec
 **Duplicate** creates an independent profile with a "Copy" suffix. It copies
 any saved PC password, but not a separate gateway password or server-key approval.
 
-**Groups:** In **Settings → Connections**, right-click the list and choose
-**New Group…**. Click a group to expand or collapse it. Right-click an empty
-group to remove it. You can also enter a **Group** name in a profile or leave
-it blank to keep it in the main menu. Clear the search and save edits before
-dragging profiles onto a group, onto **Ungrouped**, or between rows.
+**Groups:** Click **Add Group** or right-click the list and choose **New Group…**.
+Choose a group or **Ungrouped** in the profile. Click a group to expand or
+collapse it. Right-click an empty group to remove it. Clear the search and
+save edits before dragging profiles between groups or rows.
 
-**Import .rdp…** opens a single file for review or lets you select multiple
-files (⌘A for all). Check the destinations before saving. Import does not
+**Import .rdp** opens one or more `.rdp` files (⌘A for all). The filename without
+`.rdp` becomes the profile name. Check the destinations before saving. Import does not
 verify signatures, connect, run commands or import passwords from files.
 Invalid or incomplete sizes use **Fit to window**. Automatic gateway mode without a gateway
 hostname imports as a direct connection. Enter any gateway username separately.
@@ -326,7 +327,7 @@ No reboot is needed. See [Microsoft Q&A](https://learn.microsoft.com/en-us/answe
 - **RD Gateway:** HTTPS with password sign-in only, no browser login or smart
   cards. Wake on LAN requires a direct connection.
 - **Entra:** Public Microsoft cloud only. Sovereign endpoints cannot be configured.
-- **Sessions:** One monitor, no console/admin sessions. Experimental RDP 8
+- **Sessions:** One monitor. Experimental RDP 8
   can show compositing artifacts. Classic is the reliable default.
 - **Clipboard:** No images. Mac-to-Windows transfers allow 4,096 entries per
   selection. Split larger selections and archive symbolic links or paths

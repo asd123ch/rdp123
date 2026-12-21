@@ -92,6 +92,9 @@ const COMMAND_QUEUE_CAPACITY: usize = 256;
 const CLIPBOARD_QUEUE_CAPACITY: usize = 32;
 const OUTPUT_QUEUE_CAPACITY: usize = 64;
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STATIC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+// A 4096x4096 graphics frame plus protocol overhead exceeds the 64 MiB DVC default.
+const MAX_DYNAMIC_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 const CLIPBOARD_RETRY_DELAYS: [Duration; 6] = [
     Duration::from_millis(50),
     Duration::from_millis(100),
@@ -694,11 +697,7 @@ fn plan_fetch_entries(
             .any(|c| !matches!(c, std::path::Component::Normal(_)))
             && !relative.as_os_str().is_empty()
         {
-            tracing::warn!(
-                "clipboard: skipping suspicious remote path {:?}",
-                entry.wire_name
-            );
-            continue;
+            return Err("The remote folder contains an invalid path.".into());
         }
         let dest_path = if relative.as_os_str().is_empty() {
             dest.to_path_buf()
@@ -1044,8 +1043,14 @@ fn next_remote_fetch_action(remote: &mut RemoteClipboard) -> Result<RemoteFetchA
                     std::fs::create_dir_all(parent)
                         .map_err(|e| format!("creating {}: {e}", parent.display()))?;
                 }
-                let file = std::fs::File::create(&entry.dest)
-                    .map_err(|e| format!("creating {}: {e}", entry.dest.display()))?;
+                let file = std::fs::File::create_new(&entry.dest).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        "Two remote files have the same name on this Mac. Copy them separately."
+                            .to_owned()
+                    } else {
+                        format!("creating {}: {error}", entry.dest.display())
+                    }
+                })?;
                 if entry.size == Some(0) {
                     continue; // empty file, nothing to fetch
                 }
@@ -1205,6 +1210,7 @@ pub enum SessionEvent {
     PointerDefault,
     /// The server hides the pointer (e.g. touch input or full-screen video).
     PointerHidden,
+    ClipboardRequested,
     ClipboardText(String),
     ClipboardFilesOffered(RemoteFileOffer),
     /// Preparing the remote clipboard files failed; no partial selection is
@@ -1213,6 +1219,8 @@ pub enum SessionEvent {
     /// Ask the user to trust a server key fingerprint. `is_change` is true when
     /// a *different* key was previously pinned. Reply true to proceed.
     CertificateApproval {
+        host: String,
+        port: u16,
         fingerprint: String,
         is_change: bool,
         reply: oneshot::Sender<bool>,
@@ -1273,6 +1281,7 @@ pub struct SessionConfig {
     pub graphics: GraphicsMode,
     /// When false, the remote stays at a fixed resolution (window resizes just scale it).
     pub dynamic_resolution: bool,
+    pub administrative_session: bool,
     pub reconnect: bool,
     pub reconnect_per_minute: u32,
     /// Global setting: ⌘ sends Alt and ⌥ sends the Windows key.
@@ -1308,8 +1317,7 @@ struct PendingValue<T> {
 #[derive(Debug, Default)]
 struct PendingCommands {
     mouse_move: Mutex<PendingValue<(u16, u16)>>,
-    resize: Mutex<PendingValue<(u16, u16, Option<u32>)>>,
-    release_all_keys: AtomicBool,
+    resize: Mutex<PendingValue<ResizeRequest>>,
     shutdown: AtomicBool,
     shutdown_notify: tokio::sync::Notify,
 }
@@ -1325,7 +1333,7 @@ impl SessionHandle {
     pub fn try_command(&self, cmd: SessionCommand) -> bool {
         if let SessionCommand::Input(events) = &cmd {
             if let [InputEvent::MouseMove { x, y }] = events.as_slice() {
-                return self.queue_mouse_move(*x, *y);
+                return self.queue_latest(&self.pending.mouse_move, (*x, *y), cmd);
             }
         }
         match cmd {
@@ -1333,81 +1341,56 @@ impl SessionHandle {
                 width,
                 height,
                 scale,
-            } => self.queue_resize(width, height, scale),
-            SessionCommand::ReleaseAllKeys => {
-                self.pending.release_all_keys.store(true, Ordering::Release);
-                let _ = self.command_tx.try_send(SessionCommand::ReleaseAllKeys);
-                true
-            }
+            } => self.queue_latest(&self.pending.resize, (width, height, scale), cmd),
             SessionCommand::Shutdown => {
                 self.pending.shutdown.store(true, Ordering::Release);
                 self.pending.shutdown_notify.notify_one();
                 let _ = self.command_tx.try_send(SessionCommand::Shutdown);
                 true
             }
-            command => {
-                if let Err(error) = self.command_tx.try_send(command) {
-                    tracing::warn!("session command queue is full or closed: {error}");
-                    false
-                } else {
-                    true
-                }
-            }
+            command => self.enqueue(command),
         }
+    }
+
+    // Reserve the last slot for a release, behind all earlier key presses.
+    fn enqueue(&self, command: SessionCommand) -> bool {
+        let Ok(slot) = self.command_tx.try_reserve() else {
+            return false;
+        };
+        if self.command_tx.capacity() == 0 && !matches!(command, SessionCommand::ReleaseAllKeys) {
+            if matches!(command, SessionCommand::Input(ref events) if events.iter().any(|event|
+                matches!(event, InputEvent::Key { down: false, .. } | InputEvent::MouseButton { down: false, .. })))
+            {
+                slot.send(SessionCommand::ReleaseAllKeys);
+            }
+            return false;
+        }
+        slot.send(command);
+        true
     }
 
     pub fn framebuffer(&self) -> Arc<SharedFramebuffer> {
         self.framebuffer.clone()
     }
 
-    fn queue_mouse_move(&self, x: u16, y: u16) -> bool {
-        let should_signal = {
-            let mut pending = self.pending.mouse_move.lock().unwrap();
-            pending.value = Some((x, y));
+    // One queued marker per slot; the receiver takes the most recent value.
+    fn queue_latest<T>(
+        &self,
+        slot: &Mutex<PendingValue<T>>,
+        value: T,
+        marker: SessionCommand,
+    ) -> bool {
+        {
+            let mut pending = slot.lock().unwrap();
+            pending.value = Some(value);
             if pending.queued {
-                false
-            } else {
-                pending.queued = true;
-                true
+                return true;
             }
-        };
-        if !should_signal {
-            return true;
+            pending.queued = true;
         }
-        let queued = self
-            .command_tx
-            .try_send(SessionCommand::Input(vec![InputEvent::MouseMove { x, y }]))
-            .is_ok();
+        let queued = self.enqueue(marker);
         if !queued {
-            self.pending.mouse_move.lock().unwrap().queued = false;
-        }
-        queued
-    }
-
-    fn queue_resize(&self, width: u16, height: u16, scale: Option<u32>) -> bool {
-        let should_signal = {
-            let mut pending = self.pending.resize.lock().unwrap();
-            pending.value = Some((width, height, scale));
-            if pending.queued {
-                false
-            } else {
-                pending.queued = true;
-                true
-            }
-        };
-        if !should_signal {
-            return true;
-        }
-        let queued = self
-            .command_tx
-            .try_send(SessionCommand::Resize {
-                width,
-                height,
-                scale,
-            })
-            .is_ok();
-        if !queued {
-            self.pending.resize.lock().unwrap().queued = false;
+            slot.lock().unwrap().queued = false;
         }
         queued
     }
@@ -1627,8 +1610,7 @@ impl ConnectFailure {
 
 /// Delay between reconnect attempts, derived from the per-minute cap.
 fn reconnect_delay(config: &SessionConfig) -> Duration {
-    let secs = (60 / u64::from(config.reconnect_per_minute.max(1))).max(1);
-    Duration::from_secs(secs)
+    Duration::from_millis(60_000u64.div_ceil(u64::from(config.reconnect_per_minute.clamp(1, 60))))
 }
 
 fn after_active_session(
@@ -1948,7 +1930,6 @@ async fn wait_for_retry(
         if pending.shutdown.swap(false, Ordering::AcqRel) {
             return true;
         }
-        pending.release_all_keys.store(false, Ordering::Release);
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => return false,
             command = command_rx.recv() => match command {
@@ -2092,32 +2073,6 @@ async fn run_session(
                 event_cb(SessionEvent::ClipboardFilesFailed(
                     "The file transfer is busy. Please retry copying the file.".into(),
                 ));
-            }
-            if pending.release_all_keys.swap(false, Ordering::AcqRel) {
-                let fp_events = input_db.release_all();
-                if !fp_events.is_empty() {
-                    match active_stage.process_fastpath_input(&mut image, &fp_events) {
-                        Ok(outputs) => match drain_outputs(
-                            outputs,
-                            &mut reader,
-                            &out_tx,
-                            &mut active_stage,
-                            &activation_factory,
-                            &mut image,
-                            framebuffer,
-                            event_cb,
-                        )
-                        .await
-                        {
-                            Ok(true) => {
-                                break SessionEnd::Disconnected(REMOTE_ENDED.to_string());
-                            }
-                            Ok(false) => {}
-                            Err(error) => break SessionEnd::Disconnected(format!("{error:#}")),
-                        },
-                        Err(error) => break SessionEnd::Disconnected(format!("{error:#}")),
-                    }
-                }
             }
             tokio::select! {
                 _ = tokio::time::sleep_until(last_input.checked_add(policy.idle_timeout.unwrap_or_default()).unwrap_or(last_input)),
@@ -2287,10 +2242,6 @@ fn resolve_pending_command(
     pending: &PendingCommands,
 ) -> Option<SessionCommand> {
     match command {
-        SessionCommand::ReleaseAllKeys => pending
-            .release_all_keys
-            .swap(false, Ordering::AcqRel)
-            .then_some(SessionCommand::ReleaseAllKeys),
         SessionCommand::Shutdown => pending
             .shutdown
             .swap(false, Ordering::AcqRel)
@@ -2394,7 +2345,9 @@ async fn negotiate(
 ) -> std::result::Result<(ConnectionResult, SessionFramed), ConnectFailure> {
     let audio = audio.filter(|_| policy.audio);
     let display_control = DisplayControlClient::new(|_caps| Ok(Vec::new()));
-    let mut drdynvc = DrdynvcClient::new().with_dynamic_channel(display_control);
+    let mut drdynvc = DrdynvcClient::new()
+        .with_max_message_size(MAX_DYNAMIC_MESSAGE_BYTES)
+        .with_dynamic_channel(display_control);
     if let Some(player) = audio {
         // Windows 7+ prefers audio over the dynamic channel when the client
         // supports DVC; without this listener the session stays silent.
@@ -2446,6 +2399,7 @@ async fn negotiate(
             }
         }
         let backend = MacClipboardBackend {
+            pending_copies: 0,
             tx: clip_tx,
             local_clip,
             tmp: std::env::temp_dir().to_string_lossy().into_owned(),
@@ -2483,7 +2437,7 @@ async fn negotiate(
 
     // 3. Trust-on-first-use gate — before any credentials are sent via CredSSP.
     let fingerprint = fingerprint_hex(&server_public_key);
-    tofu_gate(session_trusted, &fingerprint, event_cb)
+    tofu_gate(config, session_trusted, &fingerprint, event_cb)
         .await
         .map_err(ConnectFailure::fatal)?;
 
@@ -2656,6 +2610,7 @@ async fn connect_tcp(host: &str, port: u16) -> std::result::Result<TcpStream, Co
 }
 
 async fn tofu_gate(
+    config: &SessionConfig,
     session_trusted: &mut Option<String>,
     fingerprint: &str,
     event_cb: &EventCb,
@@ -2666,6 +2621,8 @@ async fn tofu_gate(
     let is_change = session_trusted.is_some();
     let (reply, rx) = oneshot::channel();
     event_cb(SessionEvent::CertificateApproval {
+        host: config.host.clone(),
+        port: config.port,
         fingerprint: fingerprint.to_string(),
         is_change,
         reply,
@@ -2721,12 +2678,16 @@ async fn handle_command(
     event_cb: &EventCb,
 ) -> Result<bool> {
     match cmd {
-        SessionCommand::Input(events) => {
-            let (operations, last_mouse) = translate_input(events, config.swap_cmd_alt);
-            if let Some((x, y)) = last_mouse {
-                active_stage.update_mouse_pos(x, y);
-            }
-            let fp_events = input_db.apply(operations);
+        SessionCommand::Input(_) | SessionCommand::ReleaseAllKeys => {
+            let fp_events = if let SessionCommand::Input(events) = cmd {
+                let (operations, last_mouse) = translate_input(events, config.swap_cmd_alt);
+                if let Some((x, y)) = last_mouse {
+                    active_stage.update_mouse_pos(x, y);
+                }
+                input_db.apply(operations)
+            } else {
+                input_db.release_all()
+            };
             if !fp_events.is_empty() {
                 let outputs = active_stage.process_fastpath_input(image, &fp_events)?;
                 return drain_outputs(
@@ -2788,23 +2749,6 @@ async fn handle_command(
             });
             if let Err(error) = file_worker.submit(ClipSignal::CollectLocalFiles { id, paths }) {
                 event_cb(SessionEvent::ClipboardFilesFailed(error.to_string()));
-            }
-        }
-        SessionCommand::ReleaseAllKeys => {
-            let fp_events = input_db.release_all();
-            if !fp_events.is_empty() {
-                let outputs = active_stage.process_fastpath_input(image, &fp_events)?;
-                return drain_outputs(
-                    outputs,
-                    reader,
-                    out_tx,
-                    active_stage,
-                    activation_factory,
-                    image,
-                    framebuffer,
-                    event_cb,
-                )
-                .await;
             }
         }
         SessionCommand::Shutdown => {
@@ -2942,6 +2886,7 @@ async fn handle_clip_signal(
         }
         ClipSignal::InitiatePaste(format) => {
             let _ = remote_clip.submit(ClipSignal::InvalidateRemoteFiles);
+            event_cb(SessionEvent::ClipboardRequested);
             send_cliprdr(active_stage, out_tx, |c| c.initiate_paste(format)).await?;
             Ok(false)
         }
@@ -3422,10 +3367,19 @@ fn build_connector(
     client_addr: std::net::SocketAddr,
 ) -> ClientConnector {
     let mut connector = ClientConnector::new(build_config(config, audio_active), client_addr);
+    if config.administrative_session && config.avd.is_none() {
+        use ironrdp_pdu::gcc::{ClientClusterData, RedirectionFlags, RedirectionVersion};
+        // Request session zero without advertising server redirection support.
+        connector = connector.with_cluster_data(ClientClusterData {
+            flags: RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID,
+            redirection_version: RedirectionVersion::V1,
+            redirected_session_id: 0,
+        });
+    }
     // This limits each message, not the size of a file transferred in ranges.
     connector
         .static_channels
-        .set_max_message_size(64 * 1024 * 1024);
+        .set_max_message_size(MAX_STATIC_MESSAGE_BYTES);
     if config.authentication == AuthenticationMode::EntraWeb {
         connector.with_entra_auth()
     } else {
@@ -3483,6 +3437,7 @@ fn build_config(config: &SessionConfig, audio_active: bool) -> Config {
         request_data: None,
         autologon: false,
         enable_audio_playback: false,
+        redirect_multiple_audio_devices: false,
         audio_playback_mode: Some(match config.audio {
             AudioMode::ThisComputer if audio_active => AudioPlaybackMode::Client,
             AudioMode::RemoteComputer => AudioPlaybackMode::Server,
@@ -3495,6 +3450,7 @@ fn build_config(config: &SessionConfig, audio_active: bool) -> Config {
         performance_flags: PerformanceFlags::ENABLE_FONT_SMOOTHING,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
+        dynamic_time_zone: None,
         compression_type: config.compression.then_some(CompressionType::Rdp61),
         // Do not composite the server pointer into the framebuffer: that produces
         // a laggy remote cursor that lingers. Pointer shapes are decoded to RGBA
@@ -3662,6 +3618,7 @@ impl NetworkClient for NoNetworkClient {
 /// (file streams, MS-RDPECLIP 3.1.1.4).
 #[derive(Debug)]
 struct MacClipboardBackend {
+    pending_copies: usize,
     tx: Sender<ClipSignal>,
     local_clip: LocalClipState,
     tmp: String,
@@ -3670,6 +3627,16 @@ struct MacClipboardBackend {
 }
 
 impl MacClipboardBackend {
+    // IronRDP answers format requests in order. Never publish an older
+    // response using the newer copy's pasteboard snapshot.
+    fn latest_copy(&mut self) -> bool {
+        if self.pending_copies == 0 {
+            return false;
+        }
+        self.pending_copies -= 1;
+        self.pending_copies == 0
+    }
+
     fn queue_signal(&self, signal: ClipSignal) {
         if let Err(error) = self.tx.try_send(signal) {
             tracing::warn!("clipboard: signal queue is full or closed: {error}");
@@ -3905,15 +3872,19 @@ impl CliprdrBackend for MacClipboardBackend {
             f.name()
                 .is_some_and(|name| name.value() == "FileGroupDescriptorW")
         });
-        if let Some(format) = file_list.filter(|_| self.files_allowed) {
-            self.queue_signal(ClipSignal::InitiatePaste(format.id()));
+        let format = if let Some(format) = file_list.filter(|_| self.files_allowed) {
+            format.id()
         } else if available_formats
             .iter()
             .any(|f| f.id == ClipboardFormatId::CF_UNICODETEXT)
         {
-            self.queue_signal(ClipSignal::InitiatePaste(ClipboardFormatId::CF_UNICODETEXT));
+            ClipboardFormatId::CF_UNICODETEXT
         } else {
             self.queue_signal(ClipSignal::InvalidateRemoteFiles);
+            return;
+        };
+        if self.tx.try_send(ClipSignal::InitiatePaste(format)).is_ok() {
+            self.pending_copies += 1;
         }
     }
 
@@ -3941,7 +3912,7 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
-        if response.is_error() || !self.mode.allow_remote_to_local() {
+        if !self.latest_copy() || response.is_error() || !self.mode.allow_remote_to_local() {
             return;
         }
         // UTF-16 needs at most two wire bytes per UTF-8 byte, plus the terminator.
@@ -3989,7 +3960,7 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_remote_file_list(&mut self, files: &[FileDescriptor], clip_data_id: Option<u32>) {
-        if !self.files_allowed || !self.mode.allow_remote_to_local() {
+        if !self.latest_copy() || !self.files_allowed || !self.mode.allow_remote_to_local() {
             return;
         }
         let entries: Vec<RemoteFileEntry> = files
@@ -4148,6 +4119,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let local_clip: LocalClipState = Default::default();
         let backend = MacClipboardBackend {
+            pending_copies: 0,
             tx,
             local_clip: local_clip.clone(),
             tmp: "/tmp".into(),
@@ -4539,6 +4511,7 @@ mod tests {
         use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatName};
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let mut backend = MacClipboardBackend {
+            pending_copies: 0,
             tx,
             local_clip: Default::default(),
             tmp: String::new(),
@@ -4573,40 +4546,53 @@ mod tests {
 
     #[test]
     fn dvc_rejects_large_messages_before_collecting_fragments() {
+        use ironrdp_core::{decode, encode_vec};
         use ironrdp_dvc::pdu::{
-            CreateRequestPdu, DataFirstCompressedPdu, DataFirstPdu, DrdynvcDataPdu,
-            DrdynvcServerPdu,
+            ClosePdu, CreateRequestPdu, DataFirstCompressedPdu, DataFirstPdu, DrdynvcClientPdu,
+            DrdynvcDataPdu, DrdynvcServerPdu,
         };
         use ironrdp_svc::SvcProcessor;
-        let display = ironrdp_displaycontrol::client::DisplayControlClient::new(|_| Ok(Vec::new()));
-        let mut client = ironrdp_dvc::DrdynvcClient::new().with_dynamic_channel(display);
-        let create = DrdynvcServerPdu::Create(CreateRequestPdu::new(
-            1,
-            "Microsoft::Windows::RDS::DisplayControl".into(),
-        ));
-        client
-            .process(&ironrdp_core::encode_vec(&create).unwrap())
-            .unwrap();
-        for size in [128 * 1024 * 1024 + 1, u32::MAX] {
-            let packet = DrdynvcDataPdu::DataFirst(DataFirstPdu::new(1, size, vec![0]));
-            assert!(client
-                .process(&ironrdp_core::encode_vec(&packet).unwrap())
-                .is_err());
-            let compressed =
-                DrdynvcDataPdu::DataFirstCompressed(DataFirstCompressedPdu::new(1, size, vec![0]));
-            let error = client
-                .process(&ironrdp_core::encode_vec(&compressed).unwrap())
-                .unwrap_err();
-            assert!(
-                format!("{error:?}").contains("compressed message exceeds configured maximum size"),
-                "reject size before decoding compressed data"
+
+        // Use the graphics channel: Display Control now has its own 4 KiB limit.
+        let send = |packet| {
+            let gfx = ironrdp_egfx::client::GraphicsPipelineClient::new(
+                Box::new(crate::gfx::GfxHandler),
+                None,
             );
+            let mut client = ironrdp_dvc::DrdynvcClient::new()
+                .with_max_message_size(super::MAX_DYNAMIC_MESSAGE_BYTES)
+                .with_dynamic_channel(gfx);
+            let create = DrdynvcServerPdu::Create(CreateRequestPdu::new(
+                1,
+                ironrdp_egfx::CHANNEL_NAME.into(),
+            ));
+            client.process(&encode_vec(&create).unwrap()).unwrap();
+            client.process(&encode_vec(&packet).unwrap()).unwrap()
+        };
+        for size in [128 * 1024 * 1024 + 1, u32::MAX] {
+            for packet in [
+                DrdynvcDataPdu::DataFirst(DataFirstPdu::new(1, size, vec![0])),
+                // Invalid compressed data must be rejected by size before decoding.
+                DrdynvcDataPdu::DataFirstCompressed(DataFirstCompressedPdu::new(
+                    1,
+                    size,
+                    vec![0xff],
+                )),
+            ] {
+                let replies = send(packet);
+                assert_eq!(replies.len(), 1);
+                let bytes = replies[0].encode_unframed_pdu().unwrap();
+                assert_eq!(
+                    decode::<DrdynvcClientPdu>(&bytes).unwrap(),
+                    DrdynvcClientPdu::Close(ClosePdu::new(1))
+                );
+            }
         }
-        // A 4096x4096 desktop plus protocol overhead must still fit.
-        let packet = DrdynvcDataPdu::DataFirst(DataFirstPdu::new(1, 68 * 1024 * 1024, vec![0]));
-        assert!(client
-            .process(&ironrdp_core::encode_vec(&packet).unwrap())
-            .is_ok());
+        let frame = DrdynvcDataPdu::DataFirst(DataFirstPdu::new(1, 68 * 1024 * 1024, vec![0]));
+        assert!(
+            send(frame).is_empty(),
+            "a full 4096x4096 frame must still fit"
+        );
     }
 
     #[tokio::test]
@@ -4879,6 +4865,7 @@ mod tests {
             audio: AudioMode::Never,
             graphics,
             dynamic_resolution: false,
+            administrative_session: false,
             reconnect: false,
             reconnect_per_minute: 0,
             swap_cmd_alt: false,
@@ -5140,6 +5127,7 @@ mod tests {
         assert!(state.begin_offer(generation).is_some());
         let local_clip: LocalClipState = std::sync::Arc::new(std::sync::Mutex::new(state));
         let mut backend = MacClipboardBackend {
+            pending_copies: 0,
             tx,
             local_clip,
             tmp: "/tmp".to_string(),
@@ -5169,6 +5157,7 @@ mod tests {
         assert!(state.begin_offer(generation).is_some());
         let local_clip: LocalClipState = std::sync::Arc::new(std::sync::Mutex::new(state));
         let mut backend = MacClipboardBackend {
+            pending_copies: 0,
             tx,
             local_clip,
             tmp: "/tmp".to_string(),
@@ -5200,6 +5189,7 @@ mod tests {
         // requests before the session loop has drained the first response.
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let mut backend = MacClipboardBackend {
+            pending_copies: 0,
             tx,
             local_clip: std::sync::Arc::new(std::sync::Mutex::new(state)),
             tmp: "/tmp".to_string(),
@@ -5237,7 +5227,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn windows_file_copy_reaches_a_complete_local_cache_through_cliprdr() {
+    async fn file_copy_round_trips_through_cliprdr_in_both_directions() {
         let source = std::env::temp_dir().join(format!(
             "rdp123-remote-source-test-{}",
             uuid::Uuid::new_v4()
@@ -5259,6 +5249,7 @@ mod tests {
         server_state.replace(LocalClip::Files(vec![source_file.clone()]));
         let server_state: LocalClipState = std::sync::Arc::new(std::sync::Mutex::new(server_state));
         let client = CliprdrClient::new(Box::new(MacClipboardBackend {
+            pending_copies: 0,
             tx: client_tx.clone(),
             local_clip: client_state.clone(),
             tmp: "/tmp".to_string(),
@@ -5266,6 +5257,7 @@ mod tests {
             files_allowed: true,
         }));
         let server = CliprdrServer::new(Box::new(MacClipboardBackend {
+            pending_copies: 0,
             tx: server_tx,
             local_clip: server_state,
             tmp: "/tmp".to_string(),
@@ -5273,7 +5265,15 @@ mod tests {
             files_allowed: true,
         }));
 
-        let mut client = StaticVirtualChannel::new(client);
+        let mut client = super::build_connector(
+            &test_session_config(GraphicsMode::Classic, true),
+            false,
+            "127.0.0.1:3389".parse().unwrap(),
+        )
+        .with_static_channel(client)
+        .static_channels
+        .remove_by_type::<CliprdrClient>()
+        .unwrap();
         let mut server = StaticVirtualChannel::new(server);
         // Complete the real CLIPRDR client/server initialization handshake.
         let replies = deliver_cliprdr(server.start().unwrap(), &mut client);
@@ -5298,19 +5298,80 @@ mod tests {
         ));
 
         assert!(client_state.lock().unwrap().is_ready());
-        // A withdrawal must also reach a peer after the initial handshake.
+        // Offer a Mac file at the 259 UTF-16 code-unit path limit.
+        let mut local = source_file.clone();
+        local.wire_name = format!("{}\\📝.txt", "a".repeat(252));
+        client_state
+            .lock()
+            .unwrap()
+            .replace(LocalClip::Files(vec![local.clone()]));
         let sender = client
             .channel_processor_downcast_mut::<CliprdrClient>()
             .unwrap();
         let files = sender
-            .initiate_file_copy(to_file_descriptors(std::slice::from_ref(&source_file)))
+            .initiate_file_copy(to_file_descriptors(std::slice::from_ref(&local)))
             .unwrap();
         let replies = deliver_cliprdr(files.into(), &mut server);
         deliver_cliprdr(replies, &mut client);
-        assert!(matches!(
-            server_rx.try_recv(),
-            Ok(ClipSignal::InitiatePaste(_))
-        ));
+        let ClipSignal::InitiatePaste(format) = server_rx.try_recv().unwrap() else {
+            panic!("expected local file offer")
+        };
+        let receiver = server
+            .channel_processor_downcast_mut::<CliprdrServer>()
+            .unwrap();
+        let request = receiver.initiate_paste(format).unwrap();
+        let list = deliver_cliprdr(request.into(), &mut client);
+        assert!(deliver_cliprdr(list, &mut server).is_empty());
+        let ClipSignal::RemoteFileList { files, .. } = server_rx.try_recv().unwrap() else {
+            panic!("expected local file list")
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].wire_name, local.wire_name);
+
+        // Windows omits clipDataId without locking; xrdp may still send zero.
+        let block = super::FETCH_CHUNK_BYTES as usize;
+        for (index, expected) in data.chunks(block).enumerate() {
+            let stream_id = index as u32 + 1;
+            let request = FileContentsRequest {
+                stream_id,
+                data_id: (index % 2 == 1).then_some(0),
+                index: 0,
+                flags: FileContentsFlags::RANGE,
+                position: (index * block) as u64,
+                requested_size: expected.len() as u32,
+            };
+            let messages = server
+                .channel_processor_downcast_mut::<CliprdrServer>()
+                .unwrap()
+                .request_file_contents(request)
+                .unwrap();
+            assert!(deliver_cliprdr(messages.into(), &mut client).is_empty());
+            let Some(ClipSignal::SubmitFileContents(response)) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), client_rx.recv())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected local file response")
+            };
+            let messages = client
+                .channel_processor_downcast_mut::<CliprdrClient>()
+                .unwrap()
+                .submit_file_contents(response)
+                .unwrap();
+            assert!(deliver_cliprdr(messages.into(), &mut server).is_empty());
+            let ClipSignal::RemoteFileContents {
+                stream_id: id,
+                data: Some(chunk),
+            } = server_rx.try_recv().unwrap()
+            else {
+                panic!("expected uploaded data")
+            };
+            assert_eq!(id, stream_id);
+            assert!(chunk == expected, "upload mismatch at block {index}");
+        }
+
+        // A withdrawal must also reach a peer after the initial handshake.
+        client_state.lock().unwrap().replace_text(String::new());
         let clear = client
             .channel_processor_downcast_mut::<CliprdrClient>()
             .unwrap()
@@ -5687,6 +5748,7 @@ mod tests {
         assert!(state.begin_offer(generation).is_some());
         let local_clip: LocalClipState = std::sync::Arc::new(std::sync::Mutex::new(state));
         let mut backend = MacClipboardBackend {
+            pending_copies: 0,
             tx,
             local_clip,
             tmp: "/tmp".to_string(),
@@ -5722,6 +5784,7 @@ mod tests {
         state.replace(LocalClip::Text("restored original".into()));
         let local_clip: LocalClipState = std::sync::Arc::new(std::sync::Mutex::new(state));
         let mut backend = MacClipboardBackend {
+            pending_copies: 0,
             tx,
             local_clip: local_clip.clone(),
             tmp: "/tmp".to_string(),
@@ -5959,7 +6022,7 @@ mod tests {
             mouse.value = Some((40, 50));
             mouse.queued = true;
         }
-        pending.release_all_keys.store(true, Ordering::Release);
+        pending.shutdown.store(true, Ordering::Release);
 
         let command = resolve_pending_command(
             SessionCommand::Input(vec![InputEvent::MouseMove { x: 1, y: 2 }]),
@@ -5970,13 +6033,57 @@ mod tests {
             Some(SessionCommand::Input(events))
                 if matches!(events.as_slice(), [InputEvent::MouseMove { x: 40, y: 50 }])
         ));
-        assert!(pending.release_all_keys.load(Ordering::Acquire));
+        assert!(pending.shutdown.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn focus_loss_releases_after_queued_input_even_under_load() {
+        let (command_tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let handle = SessionHandle {
+            command_tx,
+            framebuffer: crate::SharedFramebuffer::new(),
+            pending: Default::default(),
+        };
+        let ctrl = |down| {
+            SessionCommand::Input(vec![InputEvent::Key {
+                keycode: 0x3b,
+                down,
+            }])
+        };
+        assert!(handle.try_command(ctrl(true)));
+        assert!(!handle.try_command(SessionCommand::LocalClipboard("retry".into())));
+        assert!(handle.try_command(SessionCommand::ReleaseAllKeys));
+        let mut next = || resolve_pending_command(rx.try_recv().unwrap(), &handle.pending).unwrap();
+        let SessionCommand::Input(events) = next() else {
+            panic!()
+        };
+        let mut keys = Database::new();
+        keys.apply(super::translate_input(events, false).0);
+        assert!(super::any_key_held(&keys));
+        assert!(matches!(next(), SessionCommand::ReleaseAllKeys));
+        keys.release_all();
+        assert!(!super::any_key_held(&keys));
+
+        assert!(handle.try_command(ctrl(true)));
+        assert!(!handle.try_command(ctrl(false)));
+        assert!(matches!(next(), SessionCommand::Input(_)));
+        assert!(matches!(next(), SessionCommand::ReleaseAllKeys));
+    }
+
+    #[test]
+    fn reconnect_never_exceeds_the_configured_rate() {
+        let mut config = test_session_config(GraphicsMode::Classic, true);
+        for rate in 1..=60 {
+            config.reconnect_per_minute = rate;
+            let minute = super::reconnect_delay(&config) * rate;
+            assert!((60_000..60_060).contains(&minute.as_millis()));
+        }
     }
 
     #[test]
     fn stale_control_markers_are_ignored() {
         let pending = PendingCommands::default();
-        assert!(resolve_pending_command(SessionCommand::ReleaseAllKeys, &pending).is_none());
+
         assert!(resolve_pending_command(SessionCommand::Shutdown, &pending).is_none());
     }
 
@@ -6000,6 +6107,36 @@ mod tests {
 
             let disabled = build_config(&test_session_config(graphics, false), false);
             assert_eq!(disabled.compression_type, None);
+        }
+    }
+
+    #[test]
+    fn only_admin_sessions_request_session_zero() {
+        use ironrdp_connector::{ClientConnectorState, Sequence as _};
+        use ironrdp_pdu::{
+            gcc::RedirectionFlags, mcs::ConnectInitial, nego::SecurityProtocol, x224::X224,
+        };
+        for admin in [false, true] {
+            let mut config = test_session_config(GraphicsMode::Classic, true);
+            config.administrative_session = admin;
+            let mut connector =
+                super::build_connector(&config, false, "127.0.0.1:12345".parse().unwrap());
+            connector.state = ClientConnectorState::BasicSettingsExchangeSendInitial {
+                selected_protocol: SecurityProtocol::HYBRID,
+            };
+            let mut buf = ironrdp_core::WriteBuf::new();
+            connector.step_no_input(&mut buf).unwrap();
+            let packet: X224<ironrdp_pdu::x224::X224Data<'_>> =
+                ironrdp_core::decode(buf.filled()).unwrap();
+            let request: ConnectInitial = ironrdp_core::decode(packet.0.data.as_ref()).unwrap();
+            let cluster = request.conference_create_request.into_gcc_blocks().cluster;
+            if admin {
+                let data = cluster.unwrap();
+                assert_eq!(data.flags, RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID);
+                assert_eq!(data.redirected_session_id, 0);
+            } else {
+                assert!(cluster.is_none());
+            }
         }
     }
 
@@ -6075,6 +6212,58 @@ mod tests {
             descriptors[2].relative_path.as_deref(),
             Some("project\\src")
         );
+    }
+
+    #[test]
+    fn duplicate_remote_file_cannot_truncate_the_first_copy() {
+        let entries = [4, 0].map(|size| RemoteFileEntry {
+            wire_name: "report.txt".into(),
+            size: Some(size),
+            is_dir: false,
+        });
+        let mut remote = RemoteClipboard {
+            files: entries.into(),
+            ..Default::default()
+        };
+        let (reply, result) = std::sync::mpsc::channel();
+        remote.request(0, "report.txt".into(), reply).unwrap();
+        let job = remote.job.as_ref().unwrap();
+        let dest = job.top_level_path.clone();
+        let cache = job.cache_dir.clone();
+        let super::RemoteFetchAction::Request(request) =
+            super::next_remote_fetch_action(&mut remote).unwrap()
+        else {
+            panic!()
+        };
+        super::apply_remote_file_contents(&mut remote, request.stream_id, Some(b"data".to_vec()))
+            .unwrap();
+        assert!(super::next_remote_fetch_action(&mut remote).is_err());
+        assert_eq!(std::fs::read(dest).unwrap(), b"data");
+        remote.invalidate();
+        assert!(result.recv().is_err());
+        assert!(!cache.exists());
+    }
+
+    #[test]
+    fn only_the_latest_remote_copy_reaches_the_mac() {
+        use ironrdp_cliprdr::pdu::{ClipboardFormat, FormatDataResponse};
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut backend = MacClipboardBackend {
+            tx,
+            pending_copies: 0,
+            local_clip: Default::default(),
+            tmp: String::new(),
+            mode: ClipboardMode::Bidirectional,
+            files_allowed: true,
+        };
+        for _ in 0..2 {
+            backend.on_remote_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]);
+            assert!(matches!(rx.try_recv(), Ok(ClipSignal::InitiatePaste(_))));
+        }
+        backend.on_format_data_response(FormatDataResponse::new_unicode_string("old"));
+        backend.on_format_data_response(FormatDataResponse::new_unicode_string("new"));
+        assert!(matches!(rx.try_recv(),Ok(ClipSignal::RemoteText(text)) if text == "new"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

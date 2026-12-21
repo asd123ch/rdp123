@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.94"
 name = "ironrdp-mstsgu"
-version = "0.1.1"
+version = "0.1.2"
 authors = [
     "Devolutions Inc. <infos@devolutions.net>",
     "Teleport <goteleport.com>",
@@ -52,6 +52,7 @@ rustls = [
 smartcard = [
     "sspi/scard",
     "sspi/dns_resolver",
+    "dep:hickory-resolver",
     "dep:picky",
     "dep:picky-asn1-der",
     "dep:picky-asn1-x509",
@@ -81,6 +82,10 @@ version = "2.11"
 [dependencies.futures-util]
 version = "0.3"
 
+[dependencies.hickory-resolver]
+version = "0.25.2"
+optional = true
+
 [dependencies.http-body-util]
 version = "0.1.4"
 features = ["channel"]
@@ -97,14 +102,14 @@ version = "0.1"
 features = ["tokio"]
 
 [dependencies.ironrdp-core]
-version = "0.3"
+version = "0.3.1"
 features = ["std"]
 
 [dependencies.ironrdp-error]
-version = "0.2"
+version = "0.2.1"
 
 [dependencies.ironrdp-tls]
-version = "0.3.1"
+version = "0.3.2"
 
 [dependencies.log]
 version = "0.4"
@@ -114,16 +119,22 @@ version = "=7.0.0-rc.31"
 optional = true
 
 [dependencies.picky-asn1-der]
-version = "0.5"
+version = "0.5.7"
 optional = true
 
 [dependencies.picky-asn1-x509]
 version = "0.16"
 optional = true
 
+[dependencies.portpicker]
+version = "0.1.1"
+
 [dependencies.sspi]
 version = "0.24"
 features = ["network_client"]
+
+[dependencies.time]
+version = "0.3.46"
 
 [dependencies.tokio]
 version = "1.52"

@@ -118,6 +118,13 @@ pub fn import(reader: impl Read) -> Result<Import> {
         c.port = port;
     }
     let opts = &mut c.rdp;
+    let admin = get("administrative session", "i")?;
+    let console = get("connect to console", "i")?;
+    opts.administrative_session = match admin.or(console) {
+        Some("1") => true,
+        None | Some("0") => false,
+        _ => bail!("Invalid administrative session setting."),
+    };
     opts.authentication = match get("enablerdsaadauth", "i")? {
         Some("1") => AuthenticationMode::EntraWeb,
         None | Some("0") => AuthenticationMode::Password,
@@ -202,13 +209,52 @@ pub fn import(reader: impl Read) -> Result<Import> {
             }
             bail!("Unknown RD Gateway field. Configure the connection manually.");
         }
-        ignored.push(key.clone());
+        if !value.is_empty() && !is_export_default(key, kind, value) {
+            ignored.push(key.clone());
+        }
     }
     Ok(Import {
         connection: c,
         ignored,
         size_fallback,
     })
+}
+
+fn is_export_default(key: &str, kind: &str, value: &str) -> bool {
+    if !kind.eq_ignore_ascii_case("i") {
+        return key == "allowed security protocols"
+            && kind.eq_ignore_ascii_case("s")
+            && value == "*";
+    }
+    match key {
+        "gatewaybrokeringtype"
+        | "targetisaadjoined"
+        | "use redirection server name"
+        | "remoteapplicationmode"
+        | "promptcredentialonce"
+        | "audiocapturemode"
+        | "prompt for credentials on client"
+        | "use multimon"
+        | "redirectsmartcards"
+        | "redirectprinters"
+        | "autoreconnection enabled"
+        | "forcehidpioptimizations"
+        | "redirected video capture encoding quality" => value == "0",
+        "networkautodetect"
+        | "bandwidthautodetect"
+        | "enablecredsspsupport"
+        | "smart sizing"
+        | "dynamic resolution" => value == "1",
+        "authentication level" => value == "2",
+        "connection type" => value == "7",
+        "disable themes"
+        | "disable cursor setting"
+        | "disable menu anims"
+        | "disable full window drag"
+        | "allow font smoothing"
+        | "disable wallpaper" => matches!(value, "0" | "1"),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -342,6 +388,37 @@ mod tests {
         assert!(import(&[255, 254, 0][..]).is_err());
         assert!(import(std::io::repeat(0)).is_err());
     }
+    #[test]
+    fn admin_session_takes_precedence_over_legacy_console() {
+        for (properties, expected) in [
+            ("", false),
+            ("connect to console:i:1", true),
+            ("administrative session:i:0\nconnect to console:i:1", false),
+            ("connect to console:i:0\nadministrative session:i:1", true),
+            ("administrative session:i:1\nconnect to console:i:1", true),
+        ] {
+            let input = format!("full address:s:pc\n{properties}");
+            let imported = import(input.as_bytes()).unwrap();
+            assert!(imported.ignored.is_empty(), "{properties}");
+            assert_eq!(imported.connection.rdp.administrative_session, expected);
+        }
+        for invalid in ["administrative session:i:2", "connect to console:s:1"] {
+            assert!(import(format!("full address:s:pc\n{invalid}").as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn import_reports_active_settings_not_empty_or_default_export_fields() {
+        let data = b"full address:s:pc\ngatewaybrokeringtype:i:0\ngatewayaccesstoken:s:\n\
+            alternate shell:s:\nredirectprinters:i:0\ndisable menu anims:i:1\n\
+            authentication level:i:2\nenablecredsspsupport:i:1\nsmart sizing:i:1\n\
+            redirectsmartcards:i:1\naudiocapturemode:i:1\nunknown:i:0";
+        assert_eq!(
+            import(&data[..]).unwrap().ignored,
+            ["audiocapturemode", "redirectsmartcards", "unknown"]
+        );
+    }
+
     #[test]
     fn only_imports_allowed_fields() {
         let i=import(&b"full address:s:pc\ngatewayusagemethod:i:4\npassword 51:b:secret\nalternate shell:s:cmd.exe\ndrivestoredirect:s:*\nsignature:s:secret"[..]).unwrap();

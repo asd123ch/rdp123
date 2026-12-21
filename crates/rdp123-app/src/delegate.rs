@@ -69,6 +69,19 @@ thread_local! {
     static DELEGATE: RefCell<Option<Retained<AppDelegate>>> = const { RefCell::new(None) };
 }
 
+pub fn session_open(id: &str) -> bool {
+    DELEGATE.with(|d| {
+        d.borrow().as_ref().is_some_and(|delegate| {
+            delegate
+                .ivars()
+                .borrow()
+                .windows
+                .values()
+                .any(|w| !w.has_ended() && w.connection_id() == id)
+        })
+    })
+}
+
 pub fn current_settings() -> Option<Retained<SettingsController>> {
     DELEGATE.with(|d| d.borrow().as_ref()?.ivars().borrow().settings.clone())
 }
@@ -116,25 +129,42 @@ pub fn save_window_size(connection_id: &str, width: u16, height: u16) {
     });
 }
 
-/// Apply the global external-STT paste preference to every open RDP window.
-pub fn set_external_stt_paste_enabled(enabled: bool) {
+pub fn apply_input_settings(settings: &rdp123_core::Settings) {
     DELEGATE.with(|d| {
         if let Some(delegate) = d.borrow().as_ref() {
             for controller in delegate.ivars().borrow().windows.values() {
-                controller.set_external_stt_paste_enabled(enabled);
+                controller.set_external_stt_paste_enabled(settings.external_stt_paste);
+                controller.set_mac_shortcuts_enabled(settings.mac_shortcuts);
             }
         }
     });
 }
 
-pub fn set_mac_shortcuts_enabled(enabled: bool) {
-    DELEGATE.with(|d| {
-        if let Some(delegate) = d.borrow().as_ref() {
-            for controller in delegate.ivars().borrow().windows.values() {
-                controller.set_mac_shortcuts_enabled(enabled);
-            }
-        }
-    });
+pub fn handle_menu_key(event: &objc2_app_kit::NSEvent) -> bool {
+    use objc2_app_kit::NSEventModifierFlags as Flags;
+    let command = match event.keyCode() {
+        125 => sel!(moveDown:),
+        126 => sel!(moveUp:),
+        36 | 76 => sel!(insertNewline:),
+        _ => return false,
+    };
+    if event
+        .modifierFlags()
+        .intersects(Flags::Command | Flags::Control | Flags::Option | Flags::Shift)
+    {
+        return false;
+    }
+    let Some(delegate) = DELEGATE.with(|d| d.borrow().clone()) else {
+        return false;
+    };
+    if !delegate
+        .ivars()
+        .try_borrow()
+        .is_ok_and(|state| state.search.as_ref().is_some_and(MenuSearch::is_editing))
+    {
+        return false;
+    }
+    delegate.handle_search_command(command)
 }
 
 pub struct AppState {
@@ -214,6 +244,13 @@ define_class!(
     }
 
     unsafe impl NSMenuDelegate for AppDelegate {
+        #[unsafe(method(menuDidClose:))]
+        fn menu_did_close(&self, _menu: &NSMenu) {
+            if let Some(search) = self.ivars().borrow_mut().search.as_mut() {
+                search.closed();
+            }
+        }
+
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
             let mtm = self.mtm();
@@ -224,18 +261,31 @@ define_class!(
     unsafe impl NSTextFieldDelegate for AppDelegate {}
     unsafe impl NSSearchFieldDelegate for AppDelegate {}
     unsafe impl NSControlTextEditingDelegate for AppDelegate {
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        unsafe fn search_command(
+            &self, _control: &objc2_app_kit::NSControl, _view: &objc2_app_kit::NSTextView,
+            command: objc2::runtime::Sel,
+        ) -> bool {
+            self.handle_search_command(command)
+        }
+
         #[unsafe(method(controlTextDidChange:))]
         fn filter_menu(&self, notification: &NSNotification) {
             let Some(field) = notification.object().and_then(|o| o.downcast::<NSSearchField>().ok()) else { return };
-            let state = self.ivars().borrow();
+            let mut state = self.ivars().borrow_mut();
             let Some(menu) = state.status_item.as_ref().and_then(|item| item.menu(self.mtm())) else { return };
-            if let Some(search) = &state.search {
+            if let Some(search) = &mut state.search {
                 search.filter(&menu, &field.stringValue().to_string());
             }
         }
     }
 
     impl AppDelegate {
+        #[unsafe(method(openSearchResult:))]
+        fn open_search_result(&self, _sender: &objc2_app_kit::NSButton) {
+            self.handle_search_command(sel!(insertNewline:));
+        }
+
         #[unsafe(method(openConnection:))]
         fn open_connection(&self, sender: Option<&AnyObject>) {
             let Some(sender) = sender else { return };
@@ -363,6 +413,9 @@ impl AppDelegate {
             }
         };
 
+        if let Some(settings) = self.ivars().borrow().settings.as_ref() {
+            settings.add_sign_in_menu(menu);
+        }
         let first = menu.numberOfItems();
         for (group, indices) in crate::groups::sections(&connections, []) {
             let submenu = if group.is_empty() {
@@ -385,15 +438,8 @@ impl AppDelegate {
                 };
                 let item = menu_item(mtm, &label, sel!(openConnection:), "");
                 item.setTag(index as isize);
-                if connection.kind == ConnectionKind::Rdp
-                    && self
-                        .ivars()
-                        .borrow()
-                        .windows
-                        .values()
-                        .any(|w| !w.has_ended() && w.connection_id() == connection.id)
-                {
-                    item.setState(NSControlStateValueOn);
+                if connection.kind == ConnectionKind::Rdp && session_open(&connection.id) {
+                    mark_session(&item, "Open session");
                 }
                 let target: &AnyObject = self;
                 unsafe { item.setTarget(Some(target)) };
@@ -410,7 +456,11 @@ impl AppDelegate {
             empty.setEnabled(false);
             menu.addItem(&empty);
         }
-        let search = MenuSearch::prepare(menu, first, &connections, search_enabled, self);
+        let previous = self.ivars().borrow_mut().search.take();
+        let mut search = MenuSearch::prepare(menu, first, &connections, search_enabled, self);
+        if let (Some(search), Some(previous)) = (&mut search, previous) {
+            search.restore(menu, &previous);
+        }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         let action = |title: &str, selector, tag| {
@@ -457,6 +507,53 @@ impl AppDelegate {
         state.search = search;
     }
 
+    fn handle_search_command(&self, command: objc2::runtime::Sel) -> bool {
+        let (menu, target) = {
+            let mut state = self.ivars().borrow_mut();
+            let Some(menu) = state
+                .status_item
+                .as_ref()
+                .and_then(|item| item.menu(self.mtm()))
+            else {
+                return false;
+            };
+            let Some(search) = state.search.as_mut() else {
+                return false;
+            };
+            if command == sel!(moveUp:) || command == sel!(moveDown:) {
+                return search.move_selection(&menu, command == sel!(moveDown:));
+            }
+            let target = if command == sel!(cancelOperation:) {
+                if search.clear(&menu) {
+                    return true;
+                }
+                None
+            } else if command == sel!(insertNewline:) {
+                let Some(index) = search.return_target(&menu) else {
+                    return true;
+                };
+                Some(index)
+            } else {
+                return false;
+            };
+            (menu, target)
+        };
+        if let Some(item) = target.and_then(|index| menu.itemAtIndex(index)) {
+            // A password prompt must not start inside the menu's event loop.
+            let tracked = menu.clone();
+            let open = block2::RcBlock::new(move || {
+                let index = tracked.indexOfItem(&item);
+                if index >= 0 && item.isEnabled() {
+                    tracked.performActionForItemAtIndex(index);
+                }
+            });
+            // Both the menu and the block stay on the main thread.
+            unsafe { objc2_foundation::NSRunLoop::mainRunLoop().performBlock(&open) };
+        }
+        menu.cancelTrackingWithoutAnimation();
+        true
+    }
+
     fn open_index(&self, index: usize) {
         let connection = self.ivars().borrow().connections.get(index).cloned();
         let Some(connection) = connection else { return };
@@ -491,7 +588,7 @@ impl AppDelegate {
             let item = menu_item(mtm, &title, sel!(showSessionFromDock:), "");
             item.setTag(tag);
             if is_key_window {
-                item.setState(NSControlStateValueOn);
+                mark_session(&item, "Active window");
             }
             let target: &AnyObject = self;
             unsafe { item.setTarget(Some(target)) };
@@ -729,6 +826,7 @@ impl AppDelegate {
             audio: opts.audio,
             graphics: opts.graphics,
             dynamic_resolution: controller.dynamic_resolution(),
+            administrative_session: opts.administrative_session,
             reconnect: opts.reconnect,
             reconnect_per_minute: opts.reconnect_per_minute,
             swap_cmd_alt: global_settings.swap_cmd_alt,
@@ -850,6 +948,7 @@ impl AppDelegate {
                 attempt,
                 max_attempts,
             } => controller.set_reconnecting(attempt, max_attempts),
+            SessionEvent::ClipboardRequested => controller.clipboard_requested(),
             SessionEvent::ClipboardText(text) => controller.set_clipboard(&text),
             SessionEvent::ClipboardFilesOffered(offer) => controller.offer_remote_files(offer),
             SessionEvent::ClipboardFilesFailed(message) => {
@@ -859,11 +958,24 @@ impl AppDelegate {
                 controller.request_gateway_consent(mtm, &message, reply);
             }
             SessionEvent::CertificateApproval {
+                host,
+                port,
                 fingerprint,
                 is_change,
                 reply,
             } => {
-                let ok = ui::prompt_certificate(mtm, &fingerprint, is_change);
+                let endpoint = if host.contains(':') {
+                    format!("[{host}]:{port}")
+                } else {
+                    format!("{host}:{port}")
+                };
+                let ok = ui::prompt_certificate(
+                    mtm,
+                    &controller.title(),
+                    &endpoint,
+                    &fingerprint,
+                    is_change,
+                );
                 let _ = reply.send(ok);
             }
             SessionEvent::EntraSignIn {
@@ -1005,6 +1117,19 @@ fn gateway_pc_username(username: &str, domain: Option<&str>) -> String {
         Some(domain) if !username.contains(['\\', '@']) => format!("{domain}\\{username}"),
         _ => username.to_owned(),
     }
+}
+
+fn mark_session(item: &NSMenuItem, description: &str) {
+    if let Some(dot) = objc2_app_kit::NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        ns_string!("circle.fill"),
+        Some(&NSString::from_str(description)),
+    ) {
+        let small =
+            objc2_app_kit::NSImageSymbolConfiguration::configurationWithPointSize_weight(8., 0.);
+        let dot = dot.imageWithSymbolConfiguration(&small).unwrap_or(dot);
+        unsafe { item.setOnStateImage(Some(&dot)) };
+    }
+    item.setState(NSControlStateValueOn);
 }
 
 fn menu_item(

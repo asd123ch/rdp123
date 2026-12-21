@@ -496,6 +496,7 @@ impl Account {
             .with_client_build(0)
             .with_client_dir("")
             .with_client_name("RDP123")
+            .with_local_time_zone(false)
             .with_platform(MajorPlatformType::MACINTOSH)
             .with_pointer_software_rendering(false)
             .with_server_pointer(true)

@@ -1,10 +1,9 @@
 # IronRDP DVC
 
-This copy of upstream 0.10.1 limits each assembled dynamic-channel message
-to 128 MiB before collecting fragments. It also checks the announced size
-before decompressing a compressed first fragment. This accommodates a full
-4096x4096 desktop with protocol overhead. Clipboard file streaming uses a
-separate static channel and is not limited to this total file size.
+RDP123 uses upstream 0.11.0 with one extra size check before decompressing
+a compressed first fragment. Oversized messages close only their channel.
+RDP123 sets a 128 MiB limit for large graphics frames; smaller channel limits
+still apply. Clipboard files stream in chunks on a separate static channel.
 
 RDP Dynamic Virtual Channel (DVC) support.
 

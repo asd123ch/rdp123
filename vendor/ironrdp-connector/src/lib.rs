@@ -1,6 +1,12 @@
 #![cfg_attr(doc, doc = include_str!("../README.md"))]
 #![doc(html_logo_url = "https://cdnweb.devolutions.net/images/projects/devolutions/logos/devolutions-icon-shadow.svg")]
 
+// Floors for dependencies of `sspi`, which it requires too low; see `Cargo.toml`.
+#[cfg(feature = "remote-guard")]
+use hickory_resolver as _;
+#[cfg(not(target_arch = "wasm32"))]
+use time as _;
+
 mod macros;
 
 mod channel_connection;
@@ -29,7 +35,7 @@ use std::sync::Arc;
 use ironrdp_core::{Encode, WriteBuf, encode_buf, encode_vec};
 use ironrdp_pdu::nego::NegoRequestData;
 use ironrdp_pdu::rdp::capability_sets::{self, BitmapCodecs};
-use ironrdp_pdu::rdp::client_info::{self, PerformanceFlags, TimezoneInfo};
+use ironrdp_pdu::rdp::client_info::{self, DynamicTimeZone, PerformanceFlags, TimezoneInfo};
 use ironrdp_pdu::x224::X224;
 use ironrdp_pdu::{PduHint, gcc, x224};
 pub use sspi;
@@ -199,7 +205,7 @@ pub enum Credentials {
         pin: String,
         config: Option<SmartCardIdentity>,
     },
-    // ironrdp-client 0.2 matches this variant unconditionally. Keep it
+    // ironrdp-client matches this variant unconditionally. Keep it
     // impossible to construct when the SSPI card backend is not compiled.
     #[cfg(not(feature = "scard"))]
     SmartCard {
@@ -350,10 +356,8 @@ pub struct Config {
     /// Allow Standard RDP Security (`PROTOCOL_RDP`, empty X.224 flags).
     ///
     /// When both [`enable_tls`](Self::enable_tls) and [`enable_credssp`](Self::enable_credssp) are
-    /// `false`, the connector would otherwise advertise no enhanced protocols. IronRDP only supports
-    /// the `ENCRYPTION_LEVEL_NONE` variant of standard RDP security (no RC4 Security Exchange), which
-    /// is appropriate for trusted local transports such as Windows Sandbox named pipes — not for
-    /// ordinary TCP sessions.
+    /// `false`, this permits an unencrypted connection.
+    /// To also offer RC4, call [`ClientConnector::with_rc4_encryption`].
     ///
     /// Defaults should stay `false`. Enable this only for known-local paths that opt in explicitly
     /// (e.g. `Transport::NamedPipe`).
@@ -417,6 +421,20 @@ pub struct Config {
     /// If true, client microphone capture is enabled and `INFO_AUDIOCAPTURE` is set
     /// in the [`ClientInfoPdu`](ironrdp_pdu::rdp::ClientInfoPdu).
     pub enable_audio_capture: bool,
+    /// If true, [`ClientInfoFlags::MULTIPLE_AUDIO_DEVICES`](ironrdp_pdu::rdp::client_info::ClientInfoFlags::MULTIPLE_AUDIO_DEVICES)
+    /// is set in the [`ClientInfoPdu`](ironrdp_pdu::rdp::ClientInfoPdu), as Windows App 2.0.1747.0 does when its
+    /// `RedirectMultipleAudioDevices` setting is on.
+    ///
+    /// [MS-RDPBCGR 2.2.1.11.1.1 Info Packet (TS_INFO_PACKET)] does not define the bit.
+    /// That it tells the server the client redirects several local audio endpoints over the `RDPAUDIO_*` dynamic
+    /// channels is inferred from the setting that sets it, as the `ironrdp-rdpaudio` crate's [Overview] records.
+    /// The connector only sets the bit: registering those channels is the caller's job, so set it only when the
+    /// channels are registered.
+    /// `ironrdp-client` sets it from the channels it registers, in place of any value its configuration holds.
+    ///
+    /// [MS-RDPBCGR 2.2.1.11.1.1 Info Packet (TS_INFO_PACKET)]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+    /// [Overview]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rdpaudio/PROTOCOL.md#overview
+    pub redirect_multiple_audio_devices: bool,
     /// Where audio playback goes. When set, this takes precedence over the legacy `enable_audio_playback`.
     ///
     /// `None` derives the mode from `enable_audio_playback`.
@@ -425,8 +443,21 @@ pub struct Config {
 
     pub license_cache: Option<Arc<dyn LicenseCache>>,
 
-    // For Timezone Redirection to sync the server's timezone with the client's.
+    /// Client time zone sent in the Client Info PDU, which a server with time zone redirection applies to the session.
+    ///
+    /// [`timezone`] builds it from an IANA time zone.
     pub timezone_info: TimezoneInfo,
+
+    /// Windows time zone key name of the client, for servers that support Dynamic DST.
+    ///
+    /// When set, the connector sets `RNS_UD_CS_SUPPORT_DYNAMIC_TIME_ZONE` in the Client Core Data and, if the server
+    /// answers with `RNS_UD_SC_DYNAMIC_DST_SUPPORTED`, sends the key name in the Client Info PDU, as
+    /// [\[MS-RDPBCGR\] 2.2.1.11.1.1.1] describes.
+    /// Such a server applies the rules it stores under that name rather than those in
+    /// [`timezone_info`](Self::timezone_info).
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.1.11.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/05ada9e4-a468-494b-8694-eb806a0ecc89
+    pub dynamic_time_zone: Option<DynamicTimeZone>,
 
     /// Bulk compression type to negotiate with the server.
     ///

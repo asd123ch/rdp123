@@ -19,6 +19,9 @@ pub use ironrdp_cfg::DriveRedirection;
 /// RDP-UDP protocol version, as offered with [`ConfigBuilder::with_udp_offer_version`].
 #[cfg(feature = "udp")]
 pub use ironrdp_rdpeudp::pdu::UdpVersion;
+/// TWAIN redirection settings, as configured with [`ConfigBuilder::with_twain_redirection`].
+#[cfg(feature = "twain")]
+pub use ironrdp_rdptwain_native::TwainRedirectionConfig;
 #[cfg(feature = "vmconnect")]
 pub use ironrdp_vmconnect::Mode as VmConnectMode;
 // ── Extension registry ────────────────────────────────────────────────────────
@@ -33,6 +36,9 @@ type DvcChannelFn = Arc<dyn Fn(&mut ironrdp_dvc::DrdynvcClient, &PropertySet) + 
 pub(crate) struct ExtensionRegistry {
     pub(crate) static_channels: Vec<StaticChannelFn>,
     pub(crate) dvc_channels: Vec<DvcChannelFn>,
+    /// Graphics pipeline capability sets advertised after the counted ones, set when DirectStream graphics attach.
+    #[cfg(feature = "dsgfx")]
+    pub(crate) egfx_extended_capabilities: Vec<ironrdp_egfx::pdu::CapabilitySet>,
 }
 
 impl Clone for ExtensionRegistry {
@@ -40,6 +46,8 @@ impl Clone for ExtensionRegistry {
         Self {
             static_channels: self.static_channels.clone(),
             dvc_channels: self.dvc_channels.clone(),
+            #[cfg(feature = "dsgfx")]
+            egfx_extended_capabilities: self.egfx_extended_capabilities.clone(),
         }
     }
 }
@@ -102,6 +110,8 @@ pub struct Config {
     pub(crate) udp_transport_enabled: bool,
     #[cfg(feature = "udp")]
     pub(crate) udp_offer_version: UdpVersion,
+    #[cfg(feature = "avd-directstream")]
+    pub(crate) direct_stream_gateway_fallback: bool,
     pub(crate) certificate_validation: ironrdp_tls::CertificateValidation,
     pub(crate) certificate_validation_callback: Option<ironrdp_tls::CertificateValidationCallback>,
     #[cfg(feature = "entra-auth")]
@@ -124,11 +134,19 @@ pub struct Config {
     pub(crate) vmconnect_framebuffer_redirection: bool,
     pub(crate) kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
     pub(crate) remote_guard_mode: RemoteGuardMode,
+    /// The Remote Assistance invitation this connection answers as the expert.
+    #[cfg(feature = "remote-assistance")]
+    pub(crate) remote_assistance: Option<crate::assistance::RemoteAssistance>,
     pub(crate) restricted_admin: bool,
+    /// The Windows 365 redirection policy building applied.
+    #[cfg(feature = "w365")]
+    pub(crate) applied_cloud_pc_policy: Option<crate::cloud_pc_policy::CloudPcRedirectionPolicy>,
     pub(crate) input_send_interval: Option<Duration>,
     pub(crate) input_keepalive_interval: Option<Duration>,
     pub(crate) fake_events_interval: Option<Duration>,
     pub(crate) tcp_connect_attempt_timeout: Option<Duration>,
+    pub(crate) initial_tcp_destination: Option<Destination>,
+    pub(crate) connection_timeout: Duration,
     pub(crate) channels: ChannelConfig,
     pub(crate) administrative_session: bool,
     pub(crate) load_balance_info: Option<String>,
@@ -197,6 +215,14 @@ impl Config {
     #[cfg(feature = "udp")]
     pub fn udp_offer_version(&self) -> UdpVersion {
         self.udp_offer_version
+    }
+
+    /// Whether an Azure Virtual Desktop connection continues through the gateway when DirectStream fails.
+    ///
+    /// See [`ConfigBuilder::with_direct_stream_gateway_fallback`].
+    #[cfg(feature = "avd-directstream")]
+    pub fn direct_stream_gateway_fallback(&self) -> bool {
+        self.direct_stream_gateway_fallback
     }
 
     /// TLS peer-certificate validation policy.
@@ -283,9 +309,25 @@ impl Config {
         self.tcp_connect_attempt_timeout
     }
 
+    /// Maximum time one connection may take from the moment its transport is connected until the connection sequence
+    /// completes.
+    pub fn connection_timeout(&self) -> Duration {
+        self.connection_timeout
+    }
+
     /// Channel/codec runtime toggles.
     pub fn channels(&self) -> &ChannelConfig {
         &self.channels
+    }
+
+    /// The local redirection policy building applied to a Windows 365 Switch launch: the one
+    /// [`ChannelConfig::cloud_pc_policy`] supplied, or else the one read from the registry.
+    ///
+    /// `None` for a launch outside Switch mode, and for a Switch launch without a supplied policy outside Windows,
+    /// which allows every redirection.
+    #[cfg(feature = "w365")]
+    pub fn applied_cloud_pc_policy(&self) -> Option<crate::cloud_pc_policy::CloudPcRedirectionPolicy> {
+        self.applied_cloud_pc_policy
     }
 
     /// Whether GCC requests the server's administrative session.
@@ -343,13 +385,25 @@ impl Config {
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("Config");
-        s.field("connector", &self.connector);
+        #[cfg_attr(
+            not(feature = "remote-assistance"),
+            expect(unused_mut, reason = "redacted for Remote Assistance only")
+        )]
+        let mut connector = self.connector.clone();
+        // The working directory carries the help session ID of a Remote Assistance invitation ([MS-RA] 2.2.7.2).
+        #[cfg(feature = "remote-assistance")]
+        if self.remote_assistance.is_some() {
+            connector.work_dir = "<redacted>".to_owned();
+        }
+        s.field("connector", &connector);
         s.field("destination", &self.destination);
         s.field("transport", &self.transport);
         #[cfg(feature = "udp")]
         s.field("udp_transport_enabled", &self.udp_transport_enabled);
         #[cfg(feature = "udp")]
         s.field("udp_offer_version", &self.udp_offer_version);
+        #[cfg(feature = "avd-directstream")]
+        s.field("direct_stream_gateway_fallback", &self.direct_stream_gateway_fallback);
         s.field("certificate_validation", &self.certificate_validation);
         s.field(
             "certificate_validation_callback",
@@ -369,11 +423,14 @@ impl fmt::Debug for Config {
         }
         s.field("kerberos_config", &self.kerberos_config);
         s.field("remote_guard_mode", &self.remote_guard_mode);
+        #[cfg(feature = "remote-assistance")]
+        s.field("remote_assistance", &self.remote_assistance);
         s.field("restricted_admin", &self.restricted_admin);
         s.field("input_send_interval", &self.input_send_interval);
         s.field("input_keepalive_interval", &self.input_keepalive_interval);
         s.field("fake_events_interval", &self.fake_events_interval);
         s.field("tcp_connect_attempt_timeout", &self.tcp_connect_attempt_timeout);
+        s.field("connection_timeout", &self.connection_timeout);
         s.field("channels", &self.channels);
         s.field("administrative_session", &self.administrative_session);
         s.field("load_balance_info", &self.load_balance_info);
@@ -441,9 +498,31 @@ pub struct ChannelConfig {
     #[cfg(feature = "clipboard")]
     pub clipboard: ClipboardType,
 
+    /// Carry the clipboard on the `CLIPRDR_DVC` dynamic virtual channel instead of the `cliprdr` static channel.
+    ///
+    /// Off by default, like Windows App's `EnableClipboardDVC` property: when on, `cliprdr` is left out of the
+    /// client network data and the clipboard waits for the server to open the dynamic channel.
+    #[cfg(feature = "clipboard")]
+    pub clipboard_dvc: bool,
+
     /// Device-redirection (RDPDR) configuration.
     #[cfg(feature = "rdpdr")]
     pub rdpdr: RdpdrConfig,
+
+    /// Carry device redirection on the `RDPDR` dynamic virtual channel instead of the `rdpdr` static channel.
+    ///
+    /// Off by default, like Windows App's `EnableRdpDrDVC` property: when on, `rdpdr` is left out of the client
+    /// network data, and every opening of the dynamic channel starts a new device redirection session.
+    #[cfg(feature = "rdpdr")]
+    pub rdpdr_dvc: bool,
+
+    /// In RemoteApp sessions, also listen for the `Microsoft::Windows::RDS::RAIL` dynamic virtual channel, which
+    /// carries RAIL once the server opens it.
+    ///
+    /// Off by default. The `rail` static channel stays in the client network data, so a server that does not
+    /// open the dynamic channel keeps using it.
+    #[cfg(feature = "rail-dvc")]
+    pub rail_dvc: bool,
 
     /// Enable QOI bitmap codec.
     ///
@@ -476,6 +555,9 @@ pub struct ChannelConfig {
     /// edit control and inserts text committed with [`crate::rdp::RdpInputEvent::CommitText`].
     #[cfg(feature = "text-input")]
     pub text_input: bool,
+    /// Microsoft Teams media optimization channels; all off by default.
+    #[cfg(any(feature = "teams-webrtc", feature = "teams-webview", feature = "teams-slimcore"))]
+    pub teams: crate::teams::TeamsConfig,
     /// Values restored to Windows MultiPoint sessions over the MS-RDPADRV `WMSAud` and `WMSDL` channels, or `None`
     /// to leave both channels unregistered.
     ///
@@ -492,6 +574,20 @@ pub struct ChannelConfig {
     /// The URI's query parameters advertise the local actions the client supports, such as `supportBluetoothSettings=true`.
     #[cfg(feature = "w365")]
     pub virtual_desktop_switch: Option<String>,
+
+    /// Whether Windows App would launch this Cloud PC in Windows 365 Boot (`boottocloud`) or Switch (`fastswitch`)
+    /// mode; `None` is an ordinary launch. Windows App takes the mode from its launch parameters, not from `.rdp`.
+    #[cfg(feature = "w365")]
+    pub cloud_pc_launch_mode: Option<crate::cloud_pc_policy::CloudPcLaunchMode>,
+
+    /// The local redirection policy to apply to a Windows 365 Switch launch, which
+    /// [`cloud_pc_launch_mode`](Self::cloud_pc_launch_mode) marks.
+    ///
+    /// `None` reads it from the registry when the configuration is built, as Windows App does, on Windows only;
+    /// elsewhere it allows every redirection. Building leaves this field as supplied, and ignores it outside Switch
+    /// mode; [`Config::applied_cloud_pc_policy`] gives the policy the build applied.
+    #[cfg(feature = "w365")]
+    pub cloud_pc_policy: Option<crate::cloud_pc_policy::CloudPcRedirectionPolicy>,
 
     /// Enable the Windows 365 battery status redirection channel.
     ///
@@ -512,13 +608,22 @@ pub struct ChannelConfig {
     #[cfg(feature = "w365")]
     pub screen_capture: bool,
 
-    /// Enable the `Microsoft::Windows::RDS::InteractiveEntraAuth` dynamic virtual channel, through which the session
-    /// host can ask for an interactive Microsoft Entra sign-in during the session.
+    /// Enable the `Microsoft::Windows::RDS::WebSignInRedirection` dynamic virtual channel and its earlier name
+    /// `Microsoft::Windows::RDS::InteractiveEntraAuth`, through which the session host can ask for an interactive
+    /// Microsoft Entra sign-in during the session.
     ///
-    /// Off by default, like in Windows App. Requests arrive as
-    /// [`RdpOutputEvent::InteractiveEntraAuthRequested`](crate::rdp::RdpOutputEvent::InteractiveEntraAuthRequested).
+    /// Off by default, like in Windows App; the `.rdp` property `redirectwebsignin` sets it.
+    /// Requests arrive as [`RdpOutputEvent::InteractiveEntraAuthRequested`](crate::rdp::RdpOutputEvent::InteractiveEntraAuthRequested).
     #[cfg(feature = "entra-auth")]
     pub interactive_entra_auth: bool,
+
+    /// Receive the video of an Azure Virtual Desktop session over DirectStream and register the
+    /// `Microsoft::Windows::RDS::DsGfx` channel that places it, painting decoded pictures into the session image.
+    ///
+    /// Off by default; the `.rdp` property `ironrdp_avd_directstream_media` overrides it.
+    /// It needs DirectStream (`ironrdp_avd_directstream:i:1`) and an H.264 decoder.
+    #[cfg(feature = "dsgfx")]
+    pub direct_stream_graphics: bool,
 
     /// Enable the MS-RDPEMSC mouse cursor dynamic virtual channel.
     ///
@@ -548,6 +653,23 @@ pub struct ChannelConfig {
     #[cfg(feature = "video")]
     pub video: crate::video::VideoConfig,
 
+    /// Audio endpoint redirection, which lets the server play and capture on several local devices. Off by default.
+    #[cfg(feature = "audio-endpoints")]
+    pub audio_endpoints: crate::audio_endpoints::AudioEndpointsConfig,
+
+    /// MS-RDPEV TSMF video redirection, which decodes media the server streams on this computer.
+    ///
+    /// Off by default.
+    #[cfg(feature = "tsmf")]
+    pub tsmf: bool,
+
+    /// Azure Virtual Desktop multimedia redirection, which plays the media of web pages the server's browser shows on
+    /// this computer.
+    ///
+    /// Off by default.
+    #[cfg(feature = "mmr")]
+    pub multimedia_redirection: bool,
+
     /// Local USB devices to redirect over MS-RDPEUSB (URBDRC), or `None` to disable the channel.
     #[cfg(feature = "usb")]
     pub usb: Option<ironrdp_rdpeusb_native::UsbRedirectionConfig>,
@@ -555,6 +677,57 @@ pub struct ChannelConfig {
     /// Plug and Play devices to redirect over MS-RDPEPNP, or `None` to leave the channels unregistered.
     #[cfg(feature = "pnp")]
     pub pnp: Option<crate::pnp::PnpConfig>,
+
+    /// TWAIN scanner redirection over the `Microsoft::Windows::RDS::TWAINRedirection` channel, or `None` to leave it
+    /// unregistered.
+    ///
+    /// Off by default. Windows App has no `.rdp` property for it: its group policy `fTWAINRedirectionEnableMode` turns
+    /// it on. Without the 64-bit TWAIN data source manager, as on platforms other than Windows, every scanner request
+    /// fails.
+    #[cfg(feature = "twain")]
+    pub twain: Option<TwainRedirectionConfig>,
+
+    /// Redirect printers with Easy Print ([MS-RDPEXPS]): the server prints XPS through its Easy Print driver, which
+    /// asks the local driver for print tickets, capabilities and properties dialogs over the `TSVCTKT` and `XPSRD`
+    /// channels, and the local driver prints the XPS jobs.
+    ///
+    /// Off by default. Windows App ties Easy Print to `redirectprinters` and has no property of its own. Only on
+    /// Windows, and only for an RDPDR backend that prints XPS jobs (`RdpdrBackend::prints_xps`), such as the one of
+    /// `ironrdp_rdpdr_native::WindowsRdpdrBackendFactory`; with another backend the printers are redirected without
+    /// Easy Print.
+    ///
+    /// [MS-RDPEXPS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
+    #[cfg(feature = "easy-print")]
+    pub easy_print: bool,
+
+    /// ShellExecute redirection, through which the session host opens URIs on the client within an allow-list.
+    ///
+    /// Off by default, like in Windows App. Requests arrive as
+    /// [`RdpOutputEvent::UriRedirectionRequested`](crate::rdp::RdpOutputEvent::UriRedirectionRequested).
+    #[cfg(feature = "rdsredir")]
+    pub uri_redirection: crate::rdsredir::UriRedirectionConfig,
+
+    /// Enable RemoteApp auxiliary redirection in RemoteApp sessions, through which the session host raises the
+    /// priority of desktop composition.
+    ///
+    /// Changes arrive as
+    /// [`RdpOutputEvent::PresentationPriorityChanged`](crate::rdp::RdpOutputEvent::PresentationPriorityChanged).
+    #[cfg(feature = "rdsredir")]
+    pub remoteapp_aux_redirection: bool,
+
+    /// Enable the UI Automation notify channel.
+    ///
+    /// Send the notification with [`RdpInputEvent::UiAutomationNotify`](crate::rdp::RdpInputEvent::UiAutomationNotify).
+    #[cfg(feature = "rdsext")]
+    pub uia_notify: bool,
+
+    /// Local pipes to share with the session over named pipe redirection; none leaves the channel unregistered.
+    #[cfg(feature = "rdsext")]
+    pub named_pipes: Vec<crate::rdsext::SharedPipe>,
+
+    /// The monitor configuration channel, which describes the client's monitors next to display control.
+    #[cfg(feature = "rdsext")]
+    pub monitor_configuration: crate::rdsext::MonitorConfigurationConfig,
 
     /// H.264 decoder for the graphics pipeline and video optimized remoting.
     ///
@@ -584,8 +757,14 @@ impl Default for ChannelConfig {
             audio: crate::audio::AudioConfig::default(),
             #[cfg(feature = "clipboard")]
             clipboard: ClipboardType::Enable,
+            #[cfg(feature = "clipboard")]
+            clipboard_dvc: false,
             #[cfg(feature = "rdpdr")]
             rdpdr: RdpdrConfig::default(),
+            #[cfg(feature = "rdpdr")]
+            rdpdr_dvc: false,
+            #[cfg(feature = "rail-dvc")]
+            rail_dvc: false,
             #[cfg(feature = "qoi")]
             qoi: true,
             #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
@@ -598,10 +777,16 @@ impl Default for ChannelConfig {
             telemetry: false,
             #[cfg(feature = "text-input")]
             text_input: false,
+            #[cfg(any(feature = "teams-webrtc", feature = "teams-webview", feature = "teams-slimcore"))]
+            teams: crate::teams::TeamsConfig::default(),
             #[cfg(feature = "multipoint")]
             multipoint: None,
             #[cfg(feature = "w365")]
             virtual_desktop_switch: None,
+            #[cfg(feature = "w365")]
+            cloud_pc_launch_mode: None,
+            #[cfg(feature = "w365")]
+            cloud_pc_policy: None,
             #[cfg(feature = "w365")]
             battery_status: false,
             #[cfg(feature = "w365")]
@@ -610,6 +795,8 @@ impl Default for ChannelConfig {
             screen_capture: false,
             #[cfg(feature = "entra-auth")]
             interactive_entra_auth: false,
+            #[cfg(feature = "dsgfx")]
+            direct_stream_graphics: false,
             mouse_cursor: false,
             max_touch_contacts: crate::rdp::RDPEI_MAX_TOUCH_CONTACTS,
             #[cfg(feature = "core-input")]
@@ -618,10 +805,30 @@ impl Default for ChannelConfig {
             cameras: crate::camera::CameraConfig::default(),
             #[cfg(feature = "video")]
             video: crate::video::VideoConfig::default(),
+            #[cfg(feature = "audio-endpoints")]
+            audio_endpoints: crate::audio_endpoints::AudioEndpointsConfig::default(),
+            #[cfg(feature = "tsmf")]
+            tsmf: false,
+            #[cfg(feature = "mmr")]
+            multimedia_redirection: false,
             #[cfg(feature = "usb")]
             usb: None,
             #[cfg(feature = "pnp")]
             pnp: None,
+            #[cfg(feature = "twain")]
+            twain: None,
+            #[cfg(feature = "easy-print")]
+            easy_print: false,
+            #[cfg(feature = "rdsredir")]
+            uri_redirection: crate::rdsredir::UriRedirectionConfig::default(),
+            #[cfg(feature = "rdsredir")]
+            remoteapp_aux_redirection: false,
+            #[cfg(feature = "rdsext")]
+            uia_notify: false,
+            #[cfg(feature = "rdsext")]
+            named_pipes: Vec::new(),
+            #[cfg(feature = "rdsext")]
+            monitor_configuration: crate::rdsext::MonitorConfigurationConfig::default(),
             h264_decoder: crate::h264::H264DecoderFactory::platform_default(),
             egfx_persistent_cache: None,
         }
@@ -938,6 +1145,11 @@ impl FromStr for DvcProxyInfo {
 const RDP_DEFAULT_PORT: u16 = 3389;
 const DEFAULT_WIDTH: u16 = 1280;
 const DEFAULT_HEIGHT: u16 = 720;
+/// The overall connection timeout of the Windows App client, which reads it from its `ConnectionTimeout` core property.
+/// See [Overall connection timeout] in `PROTOCOL.md`.
+///
+/// [Overall connection timeout]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-client/PROTOCOL.md#overall-connection-timeout
+const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// A configuration value that the consumer must supply before [`ConfigBuilder::build`] can succeed.
 ///
@@ -1056,6 +1268,11 @@ pub struct ConfigBuilder {
     enable_server_pointer: Option<bool>,
     pointer_software_rendering: Option<bool>,
     performance_flags: Option<ironrdp_pdu::rdp::client_info::PerformanceFlags>,
+    time_zone: Option<(
+        ironrdp_pdu::rdp::client_info::TimezoneInfo,
+        Option<ironrdp_pdu::rdp::client_info::DynamicTimeZone>,
+    )>,
+    local_time_zone: Option<bool>,
     audio_playback_mode: Option<ironrdp_connector::AudioPlaybackMode>,
     enable_audio_capture: Option<bool>,
     compression_type: Option<ironrdp_pdu::rdp::client_info::CompressionType>,
@@ -1072,10 +1289,15 @@ pub struct ConfigBuilder {
     rail_system_parameters: Option<Vec<ironrdp_rail::pdu::ClientSystemParameter>>,
 
     transport: TransportKind,
+    /// Negotiate TLS and CredSSP over a named pipe or Hyper-V socket instead of standard RDP security.
+    #[cfg(windows)]
+    local_transport_enhanced_security: bool,
     #[cfg(feature = "udp")]
     udp_transport_enabled: bool,
     #[cfg(feature = "udp")]
     udp_offer_version: Option<UdpVersion>,
+    #[cfg(feature = "avd-directstream")]
+    direct_stream_gateway_fallback: Option<bool>,
     graphics_pipeline: Option<bool>,
     #[cfg(feature = "vmconnect")]
     vm_id: Option<String>,
@@ -1086,6 +1308,8 @@ pub struct ConfigBuilder {
     #[cfg(all(windows, feature = "vmconnect"))]
     vmconnect_framebuffer_redirection: Option<bool>,
     rdcleanpath_token: Option<String>,
+    #[cfg(feature = "remote-assistance")]
+    remote_assistance: Option<crate::assistance::RemoteAssistance>,
     #[cfg(feature = "entra-auth")]
     entra_auth: Option<Arc<crate::entra::EntraAuthSession>>,
     #[cfg(all(feature = "gateway", feature = "entra-auth"))]
@@ -1101,6 +1325,8 @@ pub struct ConfigBuilder {
     input_keepalive_interval: Option<Duration>,
     fake_events_interval: Option<Duration>,
     tcp_connect_attempt_timeout: Option<Duration>,
+    initial_tcp_destination: Option<Destination>,
+    connection_timeout: Option<Duration>,
     channels: ChannelConfig,
     #[cfg(any(feature = "sound", feature = "rdpdr"))]
     audio_quality_mode: Option<AudioQualityMode>,
@@ -1400,6 +1626,55 @@ impl ConfigBuilder {
         self
     }
 
+    /// Answers a Windows Remote Assistance invitation as the expert.
+    ///
+    /// This sets the destination to the first address of the novice's machine (the client tries all of them), turns
+    /// CredSSP and RemoteApp mode off, and sets the user name, password, alternate shell and working directory the
+    /// novice expects in the Client Info PDU, as [`crate::assistance`] describes.
+    /// Call it after any of those settings, which it overrides; a destination set before is logged and ignored.
+    /// Explicit credentials are dropped, with a warning for smart card credentials, and the user name of a user name and
+    /// password is kept only when the invitation names none.
+    ///
+    /// The working directory carries the help session ID ([MS-RA] 2.2.7.2), so it is left out of the
+    /// [`PropertySet`], which `.rdp` exports are written from.
+    ///
+    /// [MS-RA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-ra/
+    #[cfg(feature = "remote-assistance")]
+    #[must_use]
+    pub fn with_remote_assistance(self, assistance: crate::assistance::RemoteAssistance) -> Self {
+        let mut builder = self;
+        if builder.destination.is_some() {
+            tracing::warn!("Remote Assistance connects to the novice's addresses; ignoring the destination");
+        }
+        // The invitation has at least one address, which `RemoteAssistance::new` enforces.
+        if let Some(first) = assistance.addresses().first() {
+            builder = builder.with_destination(Destination::from_parts(first.host.clone(), first.port));
+        }
+        // Explicit credentials take precedence over the user name and password, so the novice would receive them
+        // instead of "*".
+        let credentials_username = match builder.credentials.take() {
+            Some(ironrdp_connector::Credentials::UsernamePassword { username, .. }) => Some(username),
+            Some(ironrdp_connector::Credentials::SmartCard { .. }) => {
+                tracing::warn!("Remote Assistance logs on without a smart card; ignoring the smart card credentials");
+                None
+            }
+            None => None,
+        };
+        // RemoteApp mode would send an empty alternate shell and working directory.
+        let mut builder = builder
+            .with_credssp(false)
+            .with_remote_application_mode(false)
+            .with_password("*");
+        if let Some(username) = assistance.username().or(credentials_username) {
+            builder = builder.with_username(username);
+        }
+        let mut builder = builder.with_alternate_shell(crate::assistance::RemoteAssistance::ALTERNATE_SHELL);
+        builder.properties.clear_shell_working_directory();
+        builder.work_dir = Some(assistance.session_id().to_owned());
+        builder.remote_assistance = Some(assistance);
+        builder
+    }
+
     /// Set the bitmap codecs (e.g. `["remotefx:on"]`). Not reflected in the PropertySet.
     #[must_use]
     pub fn with_codecs(mut self, codecs: Vec<String>) -> Self {
@@ -1609,6 +1884,32 @@ impl ConfigBuilder {
         self
     }
 
+    /// Set the time zone sent in the Client Info PDU, which a server with time zone redirection enabled applies to the
+    /// session.
+    ///
+    /// `dynamic_time_zone` names the Windows time zone for servers that support Dynamic DST.
+    /// This takes precedence over [`Self::with_local_time_zone`].
+    #[must_use]
+    pub fn with_time_zone(
+        mut self,
+        timezone_info: ironrdp_pdu::rdp::client_info::TimezoneInfo,
+        dynamic_time_zone: Option<ironrdp_pdu::rdp::client_info::DynamicTimeZone>,
+    ) -> Self {
+        self.time_zone = Some((timezone_info, dynamic_time_zone));
+        self
+    }
+
+    /// Send the local time zone of the operating system in the Client Info PDU, which is the default, or UTC.
+    ///
+    /// A server with time zone redirection enabled applies that time zone to the session, so its clock shows the local
+    /// time.
+    /// The `ironrdp_timezone_redirection:i:0` `.rdp` property also sends UTC.
+    #[must_use]
+    pub fn with_local_time_zone(mut self, enabled: bool) -> Self {
+        self.local_time_zone = Some(enabled);
+        self
+    }
+
     /// Enable or disable bulk compression support. Upserts the `compression` property.
     #[must_use]
     pub fn with_compression(mut self, enabled: bool) -> Self {
@@ -1728,6 +2029,23 @@ impl ConfigBuilder {
         self
     }
 
+    /// Negotiates TLS and CredSSP over a local transport (a named pipe or a Hyper-V socket), as over TCP.
+    ///
+    /// Local transports default to requesting only standard RDP security (no protocol flag in the
+    /// [2.2.1.1.1] RDP Negotiation Request), which Windows Sandbox and WSLg expect. A server that requires NLA
+    /// on its local endpoint too, such as one authenticating each connection with a generated password, needs
+    /// this; [`with_credssp`](Self::with_credssp) and [`with_tls`](Self::with_tls) then apply as they do over
+    /// TCP. Other transports always negotiate enhanced security, so [`build`](Self::build) rejects this option
+    /// with them.
+    ///
+    /// [2.2.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/902b090b-9cb3-4efc-92bf-ee13373371e3
+    #[cfg(windows)]
+    #[must_use]
+    pub fn with_local_transport_enhanced_security(mut self, enabled: bool) -> Self {
+        self.local_transport_enhanced_security = enabled;
+        self
+    }
+
     /// Enables reliable RDP-UDP2 for eligible direct connections.
     ///
     /// Unsupported carriers remain TCP-only, and a failed UDP bootstrap falls
@@ -1748,6 +2066,19 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_udp_offer_version(mut self, version: UdpVersion) -> Self {
         self.udp_offer_version = Some(version);
+        self
+    }
+
+    /// Continue an Azure Virtual Desktop connection through the gateway when DirectStream fails; on by default.
+    ///
+    /// Windows App does not fall back: when DirectStream fails, it ends the connection with a disconnect reason.
+    /// With `false`, the client does the same, and the connection fails with an error whose source is the
+    /// [`ConnectFailure`](ironrdp_directstream_tokio::ConnectFailure) that names the reason, when there is one.
+    /// DirectStream itself is turned on with the `.rdp` property `ironrdp_avd_directstream:i:1`.
+    #[cfg(feature = "avd-directstream")]
+    #[must_use]
+    pub fn with_direct_stream_gateway_fallback(mut self, enabled: bool) -> Self {
+        self.direct_stream_gateway_fallback = Some(enabled);
         self
     }
 
@@ -1915,6 +2246,14 @@ impl ConfigBuilder {
         self
     }
 
+    /// Dial this address for direct TCP connections until a redirection supplies a new target.
+    /// TLS and CredSSP still authenticate the server named by [`Self::with_destination`].
+    #[must_use]
+    pub fn with_initial_tcp_destination(mut self, destination: Destination) -> Self {
+        self.initial_tcp_destination = Some(destination);
+        self
+    }
+
     /// Bound each TCP connection attempt of a direct connection.
     ///
     /// The destination host name is resolved first, then each address is tried in order, and an
@@ -1924,6 +2263,22 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_tcp_connect_attempt_timeout(mut self, timeout: Duration) -> Self {
         self.tcp_connect_attempt_timeout = Some(timeout);
+        self
+    }
+
+    /// Bound each connection from the moment its transport is connected until the connection sequence completes.
+    ///
+    /// The bound covers the X.224 negotiation, the TLS upgrade, CredSSP or Microsoft Entra authentication and the
+    /// connection finalization, or the RDCleanPath handshake in their place.
+    /// It starts once the TCP connection, the RD Gateway tunnel or the proxy WebSocket is up, so the TCP connect
+    /// attempts and the gateway setup before it are not counted.
+    /// A connection still running when it elapses fails with an error that names the step it was in.
+    /// Each server redirection target and each reconnection gets the full timeout again.
+    /// The default is 900 seconds, the overall connection timeout of the Windows App client.
+    /// [`build`](Self::build) rejects a zero timeout.
+    #[must_use]
+    pub fn with_connection_timeout(mut self, timeout: Duration) -> Self {
+        self.connection_timeout = Some(timeout);
         self
     }
 
@@ -2043,6 +2398,36 @@ impl ConfigBuilder {
         self
     }
 
+    /// Carry the clipboard on the `CLIPRDR_DVC` dynamic channel instead of the `cliprdr` static channel.
+    ///
+    /// See [`ChannelConfig::clipboard_dvc`].
+    #[cfg(feature = "clipboard")]
+    #[must_use]
+    pub fn with_clipboard_dvc(mut self, enabled: bool) -> Self {
+        self.channels.clipboard_dvc = enabled;
+        self
+    }
+
+    /// Carry device redirection on the `RDPDR` dynamic channel instead of the `rdpdr` static channel.
+    ///
+    /// See [`ChannelConfig::rdpdr_dvc`].
+    #[cfg(feature = "rdpdr")]
+    #[must_use]
+    pub fn with_rdpdr_dvc(mut self, enabled: bool) -> Self {
+        self.channels.rdpdr_dvc = enabled;
+        self
+    }
+
+    /// Listen for the `Microsoft::Windows::RDS::RAIL` dynamic channel in RemoteApp sessions.
+    ///
+    /// See [`ChannelConfig::rail_dvc`].
+    #[cfg(feature = "rail-dvc")]
+    #[must_use]
+    pub fn with_rail_dvc(mut self, enabled: bool) -> Self {
+        self.channels.rail_dvc = enabled;
+        self
+    }
+
     /// Selects the local drives to redirect (`drivestoredirect`).
     #[cfg(feature = "rdpdr")]
     #[must_use]
@@ -2067,6 +2452,22 @@ impl ConfigBuilder {
     pub fn with_printers(mut self, enabled: bool) -> Self {
         self.channels.rdpdr.printers = enabled;
         self.properties.set_redirect_printers(enabled);
+        self
+    }
+
+    /// Enable TWAIN scanner redirection with the given settings, or disable it with `None`.
+    #[cfg(feature = "twain")]
+    #[must_use]
+    pub fn with_twain_redirection(mut self, twain: Option<TwainRedirectionConfig>) -> Self {
+        self.channels.twain = twain;
+        self
+    }
+
+    /// Enable or disable Easy Print (MS-RDPEXPS) for the redirected printers.
+    #[cfg(feature = "easy-print")]
+    #[must_use]
+    pub fn with_easy_print(mut self, enabled: bool) -> Self {
+        self.channels.easy_print = enabled;
         self
     }
 
@@ -2137,6 +2538,58 @@ impl ConfigBuilder {
         self
     }
 
+    /// Enable or disable audio endpoint redirection: the server then enumerates the local playback devices (when
+    /// audio plays on this computer) and capture devices (when microphone redirection is on) and uses several at once.
+    #[cfg(feature = "audio-endpoints")]
+    #[must_use]
+    pub fn with_audio_endpoint_redirection(mut self, enabled: bool) -> Self {
+        self.properties.insert(
+            crate::audio_endpoints::REDIRECT_MULTIPLE_DEVICES_PROPERTY,
+            i64::from(enabled),
+        );
+        self.channels.audio_endpoints.enabled = enabled;
+        self
+    }
+
+    /// Remember the default audio device the server chooses during audio endpoint redirection and offer it as the
+    /// default in later sessions.
+    #[cfg(feature = "audio-endpoints")]
+    #[must_use]
+    pub fn with_sync_server_default_audio_device(mut self, enabled: bool) -> Self {
+        self.properties
+            .insert(crate::audio_endpoints::SYNC_SERVER_DEFAULT_PROPERTY, i64::from(enabled));
+        self.channels.audio_endpoints.sync_server_default_device = enabled;
+        self
+    }
+
+    /// Enable or disable MS-RDPEV TSMF video redirection.
+    #[cfg(feature = "tsmf")]
+    #[must_use]
+    pub fn with_tsmf(mut self, enabled: bool) -> Self {
+        self.properties
+            .insert(crate::media_redirection::TSMF_PROPERTY, i64::from(enabled));
+        self.channels.tsmf = enabled;
+        self
+    }
+
+    /// Select the Microsoft Teams media optimization channels the client offers.
+    #[cfg(any(feature = "teams-webrtc", feature = "teams-webview", feature = "teams-slimcore"))]
+    #[must_use]
+    pub fn with_teams(mut self, teams: crate::teams::TeamsConfig) -> Self {
+        self.channels.teams = teams;
+        self
+    }
+
+    /// Enable or disable Azure Virtual Desktop multimedia redirection.
+    #[cfg(feature = "mmr")]
+    #[must_use]
+    pub fn with_multimedia_redirection(mut self, enabled: bool) -> Self {
+        self.properties
+            .insert(crate::media_redirection::MMR_PROPERTY, i64::from(enabled));
+        self.channels.multimedia_redirection = enabled;
+        self
+    }
+
     /// Enable the Windows MultiPoint audio level and drive letter persistence channels with the given settings, or
     /// disable them with `None`.
     #[cfg(feature = "multipoint")]
@@ -2151,6 +2604,25 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_virtual_desktop_switch(mut self, launch_uri: Option<String>) -> Self {
         self.channels.virtual_desktop_switch = launch_uri;
+        self
+    }
+
+    /// Mark the connection as a Windows 365 Boot or Switch launch, or as an ordinary launch with `None`.
+    ///
+    /// A Switch launch applies the local redirection policy (see [`with_cloud_pc_policy`](Self::with_cloud_pc_policy)).
+    /// The virtual desktop control channel still needs [`with_virtual_desktop_switch`](Self::with_virtual_desktop_switch).
+    #[cfg(feature = "w365")]
+    #[must_use]
+    pub fn with_cloud_pc_launch_mode(mut self, mode: Option<crate::cloud_pc_policy::CloudPcLaunchMode>) -> Self {
+        self.channels.cloud_pc_launch_mode = mode;
+        self
+    }
+
+    /// Set the local redirection policy of a Windows 365 Switch launch instead of reading it from the registry.
+    #[cfg(feature = "w365")]
+    #[must_use]
+    pub fn with_cloud_pc_policy(mut self, policy: crate::cloud_pc_policy::CloudPcRedirectionPolicy) -> Self {
+        self.channels.cloud_pc_policy = Some(policy);
         self
     }
 
@@ -2178,13 +2650,64 @@ impl ConfigBuilder {
         self
     }
 
-    /// Enable the `Microsoft::Windows::RDS::InteractiveEntraAuth` dynamic virtual channel.
+    /// Set the ShellExecute redirection settings.
+    #[cfg(feature = "rdsredir")]
+    #[must_use]
+    pub fn with_uri_redirection(mut self, config: crate::rdsredir::UriRedirectionConfig) -> Self {
+        self.channels.uri_redirection = config;
+        self
+    }
+
+    /// Enable or disable RemoteApp auxiliary redirection in RemoteApp sessions.
+    #[cfg(feature = "rdsredir")]
+    #[must_use]
+    pub fn with_remoteapp_aux_redirection(mut self, enabled: bool) -> Self {
+        self.channels.remoteapp_aux_redirection = enabled;
+        self
+    }
+
+    /// Enable or disable the UI Automation notify channel.
+    #[cfg(feature = "rdsext")]
+    #[must_use]
+    pub fn with_uia_notify(mut self, enabled: bool) -> Self {
+        self.channels.uia_notify = enabled;
+        self
+    }
+
+    /// Share local pipes with the session over named pipe redirection; none disables the channel.
+    #[cfg(feature = "rdsext")]
+    #[must_use]
+    pub fn with_named_pipes(mut self, pipes: Vec<crate::rdsext::SharedPipe>) -> Self {
+        self.channels.named_pipes = pipes;
+        self
+    }
+
+    /// Enable or disable the monitor configuration channel, keeping its options.
+    #[cfg(feature = "rdsext")]
+    #[must_use]
+    pub fn with_monitor_configuration(mut self, enabled: bool) -> Self {
+        self.channels.monitor_configuration.enabled = enabled;
+        self
+    }
+
+    /// Enable web sign-in redirection, the interactive Microsoft Entra sign-in dynamic virtual channel.
     ///
     /// See [`ChannelConfig::interactive_entra_auth`].
     #[cfg(feature = "entra-auth")]
     #[must_use]
     pub fn with_interactive_entra_auth(mut self, enabled: bool) -> Self {
         self.channels.interactive_entra_auth = enabled;
+        self.properties.set_redirect_web_sign_in(enabled);
+        self
+    }
+
+    /// Enable or disable DirectStream graphics.
+    ///
+    /// See [`ChannelConfig::direct_stream_graphics`].
+    #[cfg(feature = "dsgfx")]
+    #[must_use]
+    pub fn with_direct_stream_graphics(mut self, enabled: bool) -> Self {
+        self.channels.direct_stream_graphics = enabled;
         self
     }
 
@@ -2369,6 +2892,13 @@ impl ConfigBuilder {
         self
     }
 
+    #[cfg_attr(
+        not(all(feature = "gateway", feature = "entra-auth")),
+        expect(
+            clippy::unused_self,
+            reason = "only an AVD gateway connection reads the configuration"
+        )
+    )]
     fn is_avd_gateway(&self) -> bool {
         #[cfg(all(feature = "gateway", feature = "entra-auth"))]
         {
@@ -2483,7 +3013,6 @@ impl ConfigBuilder {
     )]
     pub fn build(mut self) -> anyhow::Result<Config> {
         use ironrdp_pdu::rdp::capability_sets::client_codecs_capabilities;
-        use ironrdp_pdu::rdp::client_info::TimezoneInfo;
 
         let smart_card = matches!(self.credentials, Some(ironrdp_connector::Credentials::SmartCard { .. }));
         if let Some(ironrdp_connector::Credentials::UsernamePassword { username, password }) = &self.credentials {
@@ -2516,6 +3045,9 @@ impl ConfigBuilder {
         );
         if let Some(timeout) = self.tcp_connect_attempt_timeout {
             anyhow::ensure!(!timeout.is_zero(), "the TCP connect attempt timeout must not be zero");
+        }
+        if let Some(timeout) = self.connection_timeout {
+            anyhow::ensure!(!timeout.is_zero(), "the connection timeout must not be zero");
         }
 
         if let Some(load_balance_info) = &self.load_balance_info {
@@ -2707,10 +3239,17 @@ impl ConfigBuilder {
         // TCP/gateway paths on enhanced security by default.
         // Check before consuming `self.transport` below.
         #[cfg(windows)]
-        let enable_standard_rdp_security = matches!(
+        let local_transport = matches!(
             &self.transport,
             TransportKind::NamedPipe { .. } | TransportKind::HvSocket { .. }
         );
+        #[cfg(windows)]
+        anyhow::ensure!(
+            local_transport || !self.local_transport_enhanced_security,
+            "local transport enhanced security applies only to a named pipe or Hyper-V socket transport"
+        );
+        #[cfg(windows)]
+        let enable_standard_rdp_security = local_transport && !self.local_transport_enhanced_security;
         #[cfg(not(windows))]
         let enable_standard_rdp_security = false;
 
@@ -2942,6 +3481,13 @@ impl ConfigBuilder {
             None
         };
 
+        // UTC, the time zone of an empty `TimezoneInfo`, is sent when the local one is unknown or not wanted.
+        let (timezone_info, dynamic_time_zone) = match self.time_zone {
+            Some(time_zone) => time_zone,
+            None if self.local_time_zone.unwrap_or(true) => crate::timezone::local_time_zone().unwrap_or_default(),
+            None => Default::default(),
+        };
+
         let audio_playback_mode = self.audio_playback_mode.unwrap_or_default();
         let connector = ironrdp_connector::Config {
             credentials: self
@@ -2988,6 +3534,8 @@ impl ConfigBuilder {
             // The legacy field mirrors the mode for consumers that still read it.
             enable_audio_playback: audio_playback_mode == ironrdp_connector::AudioPlaybackMode::Client,
             enable_audio_capture: self.enable_audio_capture.unwrap_or(false),
+            // Set when connecting, from the audio endpoint redirection channel settings.
+            redirect_multiple_audio_devices: false,
             audio_playback_mode: Some(audio_playback_mode),
             request_data: None,
             pointer_software_rendering: self.pointer_software_rendering.unwrap_or(false),
@@ -2998,7 +3546,8 @@ impl ConfigBuilder {
             rdp_version: self.rdp_version.unwrap_or(ironrdp_pdu::gcc::RdpVersion::V5_PLUS),
             compression_type,
             performance_flags: self.performance_flags.unwrap_or_default(),
-            timezone_info: TimezoneInfo::default(),
+            timezone_info,
+            dynamic_time_zone,
             alternate_shell: if remote_application_mode {
                 String::new()
             } else {
@@ -3024,6 +3573,10 @@ impl ConfigBuilder {
             properties.remove(&key);
         });
 
+        #[cfg(feature = "w365")]
+        let applied_cloud_pc_policy =
+            crate::cloud_pc_policy::enforce(&mut self.channels).context("Windows 365 redirection policy")?;
+
         Ok(Config {
             connector,
             destination: self.destination.context("server address is required")?,
@@ -3032,6 +3585,8 @@ impl ConfigBuilder {
             udp_transport_enabled: self.udp_transport_enabled,
             #[cfg(feature = "udp")]
             udp_offer_version: self.udp_offer_version.unwrap_or(UdpVersion::V3),
+            #[cfg(feature = "avd-directstream")]
+            direct_stream_gateway_fallback: self.direct_stream_gateway_fallback.unwrap_or(true),
             certificate_validation,
             certificate_validation_callback: self.certificate_validation_callback,
             #[cfg(feature = "entra-auth")]
@@ -3044,6 +3599,8 @@ impl ConfigBuilder {
             avd_sso_logon_token: self.avd_sso_logon_token,
             #[cfg(feature = "vmconnect")]
             vm_id: self.vm_id,
+            #[cfg(feature = "remote-assistance")]
+            remote_assistance: self.remote_assistance,
             #[cfg(feature = "vmconnect")]
             vmconnect_mode: self.vmconnect_mode,
             #[cfg(all(windows, feature = "vmconnect"))]
@@ -3057,7 +3614,11 @@ impl ConfigBuilder {
             input_keepalive_interval: self.input_keepalive_interval,
             fake_events_interval: self.fake_events_interval,
             tcp_connect_attempt_timeout: self.tcp_connect_attempt_timeout,
+            initial_tcp_destination: self.initial_tcp_destination,
+            connection_timeout: self.connection_timeout.unwrap_or(DEFAULT_CONNECTION_TIMEOUT),
             channels: self.channels,
+            #[cfg(feature = "w365")]
+            applied_cloud_pc_policy,
             administrative_session: self.administrative_session,
             load_balance_info: self.load_balance_info,
             use_redirection_server_name: self.use_redirection_server_name,
@@ -3310,6 +3871,9 @@ impl ConfigBuilder {
         if let Some(enabled) = ps.get::<i64>("ironrdp_egfx") {
             self.graphics_pipeline = Some(enabled != 0);
         }
+        if let Some(enabled) = ps.get::<i64>("ironrdp_timezone_redirection") {
+            self.local_time_zone = Some(enabled != 0);
+        }
         // Off unless asked for, unlike mstsc. `1` asks for the per-user cache mstsc also keeps, at
         // the default location unless a path was already chosen; `0` turns it off.
         match ps.get::<i64>("bitmapcachepersistenable") {
@@ -3322,6 +3886,23 @@ impl ConfigBuilder {
         #[cfg(feature = "video")]
         if ps.get::<i64>("videoplaybackmode") == Some(0) {
             self.channels.video.enabled = false;
+        }
+        #[cfg(feature = "audio-endpoints")]
+        {
+            if let Some(enabled) = ps.get::<i64>(crate::audio_endpoints::REDIRECT_MULTIPLE_DEVICES_PROPERTY) {
+                self.channels.audio_endpoints.enabled = enabled != 0;
+            }
+            if let Some(enabled) = ps.get::<i64>(crate::audio_endpoints::SYNC_SERVER_DEFAULT_PROPERTY) {
+                self.channels.audio_endpoints.sync_server_default_device = enabled != 0;
+            }
+        }
+        #[cfg(feature = "tsmf")]
+        if let Some(enabled) = ps.get::<i64>(crate::media_redirection::TSMF_PROPERTY) {
+            self.channels.tsmf = enabled != 0;
+        }
+        #[cfg(feature = "mmr")]
+        if let Some(enabled) = ps.get::<i64>(crate::media_redirection::MMR_PROPERTY) {
+            self.channels.multimedia_redirection = enabled != 0;
         }
         #[cfg(feature = "camera")]
         if let Some(cameras) = ps.get::<&str>("camerastoredirect") {
@@ -3465,10 +4046,18 @@ impl ConfigBuilder {
             }
             let _ = redirect;
         }
+        #[cfg(feature = "entra-auth")]
+        if let Some(redirect) = ps.redirect_web_sign_in() {
+            self.channels.interactive_entra_auth = redirect;
+        }
         #[cfg(feature = "location")]
         if let Some(redirect) = ps.get::<bool>("redirectlocation") {
             self.channels.location = redirect;
         }
+        #[cfg(feature = "rdsredir")]
+        crate::rdsredir::apply_properties(&mut self.channels.uri_redirection, ps);
+        #[cfg(feature = "rdsext")]
+        crate::rdsext::apply_properties(&mut self.channels.monitor_configuration, ps);
 
         #[cfg(feature = "rdpdr")]
         if let Some(enabled) = ps.enable_rdpdr() {

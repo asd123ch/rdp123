@@ -24,16 +24,29 @@ const BUNDLE_ID: &str = "ch.asd123.rdp123";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> Result<()> {
-    let cmd = env::args().nth(1).unwrap_or_default();
-    match cmd.as_str() {
-        "bundle" => bundle().map(|_| ()),
-        "install" => install(),
-        "release" => release(env::args().skip(2).any(|arg| arg == "--skip-notarization")),
-        other => {
-            eprintln!("unknown xtask command: {other:?}");
-            eprintln!("usage: cargo xtask [bundle|install|release [--skip-notarization]]");
-            std::process::exit(2);
-        }
+    let mut args = env::args().skip(1);
+    match (args.next().as_deref(), args.next().as_deref(), args.next()) {
+        (Some("bundle"), None, None) => bundle().map(|_| ()),
+        (Some("install"), None, None) => install(),
+        (Some("release"), None, None) => release(false),
+        (Some("release"), Some("--skip-notarization"), None) => release(true),
+        _ => bail!("usage: cargo xtask [bundle|install|release [--skip-notarization]]"),
+    }
+}
+
+fn require_quit() -> Result<()> {
+    let status = Command::new("/usr/bin/pgrep")
+        .args([
+            "-f",
+            "^/Applications/RDP123[.]app/Contents/MacOS/rdp123( |$)",
+        ])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .context("checking whether RDP123 is running")?;
+    match status.code() {
+        Some(1) => Ok(()),
+        Some(0) => bail!("Quit RDP123 and finish any file transfers before installing."),
+        _ => bail!("Could not confirm that RDP123 has quit."),
     }
 }
 
@@ -47,6 +60,7 @@ fn lsregister(args: &[&str]) {
 /// copy from `dist/` and Launch Services so the app doesn't appear twice in
 /// Spotlight/Launchpad.
 fn install() -> Result<()> {
+    require_quit()?;
     let app = bundle()?;
     let dest = Path::new("/Applications").join(format!("{APP_NAME}.app"));
     let stage_root = dest
@@ -62,15 +76,10 @@ fn install() -> Result<()> {
                 .args(["--verify", "--deep", "--strict"])
                 .arg(&staged))
         });
-    if let Err(error) = prepared {
+    if let Err(error) = prepared.and_then(|()| require_quit()) {
         let _ = fs::remove_dir_all(&stage_root);
         return Err(error.context("the installed app was left unchanged"));
     }
-
-    // Quit a running instance so the copy can replace it.
-    let _ = Command::new("pkill")
-        .args(["-f", "RDP123.app/Contents/MacOS"])
-        .status();
 
     replace_staged_app(&staged, &dest, &stage_root.join("previous.app"))?;
     fs::remove_dir_all(&stage_root).context("removing the installation staging directory")?;

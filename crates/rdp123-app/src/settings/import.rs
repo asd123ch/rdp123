@@ -9,7 +9,13 @@ pub(super) fn read(path: &Path) -> Result<Import, String> {
         return Err("Not a regular file.".into());
     }
     let file = std::fs::File::open(path).map_err(|_| "Cannot read file. Check permissions.")?;
-    rdp_file::import(file).map_err(|err| err.to_string())
+    let mut imported = rdp_file::import(file).map_err(|err| err.to_string())?;
+    if let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::trim) {
+        if !name.is_empty() && !name.chars().any(char::is_control) {
+            imported.connection.name = name.to_owned();
+        }
+    }
+    Ok(imported)
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -18,6 +24,7 @@ struct Destination {
     port: u16,
     gateway: Option<String>,
     entra: bool,
+    administrative_session: bool,
     account: String,
 }
 
@@ -42,6 +49,7 @@ impl Destination {
                 .as_ref()
                 .map(|g| g.server.to_ascii_lowercase()),
             entra: c.rdp.authentication == AuthenticationMode::EntraWeb,
+            administrative_session: c.rdp.administrative_session,
             account: account(c, shared).to_lowercase(),
         }
     }
@@ -50,6 +58,7 @@ impl Destination {
 struct Choice {
     connection: Connection,
     check: Retained<NSButton>,
+    manual: Cell<Option<bool>>,
 }
 
 struct Selection {
@@ -80,7 +89,10 @@ define_class!(
 
     impl ImportSelection {
         #[unsafe(method(toggleRow:))]
-        fn toggle_row(&self, _sender: &NSButton) {
+        fn toggle_row(&self, sender: &NSButton) {
+            if let Some(row) = self.ivars().rows.get(sender.tag() as usize) {
+                row.manual.set(Some(sender.state() == NSControlStateValueOn));
+            }
             self.update_count();
         }
 
@@ -92,6 +104,7 @@ define_class!(
         #[unsafe(method(clearSelection:))]
         fn clear_selection(&self, _sender: &NSButton) {
             for row in &self.ivars().rows {
+                row.manual.set(Some(false));
                 row.check.setState(NSControlStateValueOff);
             }
             self.update_count();
@@ -109,13 +122,15 @@ impl ImportSelection {
             let key = Destination::new(c, shared.trim());
             let duplicate = state.existing.contains(&key) || !seen.insert(key);
             // Editing the shared username may create duplicates, but must never select a host.
-            if reset || duplicate {
-                row.check.setState(if duplicate {
-                    NSControlStateValueOff
-                } else {
-                    NSControlStateValueOn
-                });
+            if reset {
+                row.manual.set(None);
             }
+            row.check
+                .setState(if row.manual.get().unwrap_or(!duplicate) {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
             let mut title = if c.host.contains(':') {
                 format!("[{}]:{}", c.host, c.port)
             } else {
@@ -123,6 +138,9 @@ impl ImportSelection {
             };
             if let Some(gw) = &c.rdp.gateway {
                 title.push_str(&format!(" via {}", gw.server));
+            }
+            if c.rdp.administrative_session {
+                title.push_str("   ·   Admin session");
             }
             let user = account(c, shared.trim());
             if !user.is_empty() {
@@ -188,7 +206,57 @@ fn detail(import: &Import) -> String {
 }
 
 impl SettingsController {
-    pub(super) fn import_batch(&self, paths: &[PathBuf]) {
+    fn import_task<T: Send + 'static>(
+        &self,
+        title: &str,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&Self, T) + 'static,
+    ) {
+        let mtm = self.mtm();
+        let Some(window) = self.ivars().window.borrow().clone() else {
+            return;
+        };
+        let progress = NSAlert::new(mtm);
+        progress.setMessageText(&NSString::from_str(title));
+        progress
+            .addButtonWithTitle(&NSString::from_str("Please wait"))
+            .setEnabled(false);
+        progress.beginSheetModalForWindow_completionHandler(&window, None);
+        let ui = dispatch2::MainThreadBound::new((self.retain(), window, progress, done), mtm);
+        std::thread::spawn(move || {
+            let result = work();
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new().unwrap();
+                let (settings, window, progress, done) = ui.into_inner(mtm);
+                window.endSheet(&progress.window());
+                done(&settings, result);
+            });
+        });
+    }
+
+    pub(super) fn import_batch(&self, paths: Vec<PathBuf>) {
+        self.import_task(
+            "Reading RDP files…",
+            move || {
+                let mut files: Vec<_> = paths
+                    .iter()
+                    .map(|path| {
+                        let name = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        (name, read(path))
+                    })
+                    .collect();
+                files.sort_by_key(|(_, file)| file.is_ok());
+                files
+            },
+            Self::review_batch,
+        );
+    }
+
+    fn review_batch(&self, files: Vec<(String, Result<Import, String>)>) {
         let mtm = self.mtm();
         let Some(store) = self.ivars().store.borrow().clone() else {
             ui::show_error(
@@ -198,19 +266,6 @@ impl SettingsController {
             );
             return;
         };
-        let mut files: Vec<_> = paths
-            .iter()
-            .map(|path| {
-                let name = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                (name, read(path))
-            })
-            .collect();
-        // Show failed files first, including when the list is long.
-        files.sort_by_key(|(_, file)| file.is_ok());
         let failed = files.iter().filter(|(_, file)| file.is_err()).count();
         let has_gateway = files.iter().any(|(_, file)| {
             file.as_ref()
@@ -297,41 +352,62 @@ impl SettingsController {
         );
         selection.refresh(true);
         alert.setAccessoryView(Some(&view));
-        while alert.runModal() == 1000 {
+        self.confirm_batch(store, alert, selection);
+    }
+
+    fn confirm_batch(
+        &self,
+        store: ProfileStore,
+        alert: Retained<NSAlert>,
+        selection: Retained<ImportSelection>,
+    ) {
+        let state = selection.ivars();
+        if alert.runModal() == 1000 {
             let selected: Vec<_> = selection.selected().cloned().collect();
             let count = selected.len();
             if count == 0 {
-                break;
+                return;
             }
             let password = Zeroizing::new(if state.password.isEnabled() {
                 state.password.stringValue().to_string()
             } else {
                 String::new()
             });
-            match store.import_connections(
-                selected,
-                &state.group.stringValue().to_string(),
-                &state.user.stringValue().to_string(),
-                &password,
-                &state.gateway.stringValue().to_string(),
-            ) {
-                Ok(document) => {
-                    let first = document.connections.len() - count;
-                    let iv = self.ivars();
-                    iv.collapsed
-                        .borrow_mut()
-                        .remove(&document.connections[first].group);
-                    *iv.document.borrow_mut() = document;
-                    self.clear_search();
-                    self.select_row(first as isize);
-                    break;
-                }
-                Err(error) => {
-                    ui::show_error(mtm, "Cannot import connections", &format!("{error:#}"))
-                }
-            }
+            let group = state.group.stringValue().to_string();
+            let user = state.user.stringValue().to_string();
+            let gateway = state.gateway.stringValue().to_string();
+            let worker = store.clone();
+            self.import_task(
+                "Importing connections…",
+                move || worker.prepare_import(selected, &group, &user, &password, &gateway),
+                move |settings, batch| match batch.and_then(|batch| batch.commit()) {
+                    Ok(document) => {
+                        selection
+                            .ivars()
+                            .password
+                            .setStringValue(&NSString::from_str(""));
+                        let first = document.connections.len() - count;
+                        let iv = settings.ivars();
+                        iv.collapsed
+                            .borrow_mut()
+                            .remove(&document.connections[first].group);
+                        *iv.document.borrow_mut() = document;
+                        settings.clear_search();
+                        settings.select_row(first as isize);
+                    }
+                    Err(error) => {
+                        ui::show_error(
+                            settings.mtm(),
+                            "Cannot import connections",
+                            &format!("{error:#}"),
+                        );
+                        settings.confirm_batch(store, alert, selection);
+                    }
+                },
+            );
+        } else {
+            state.password.setStringValue(&NSString::from_str(""));
         }
-        state.password.setStringValue(&NSString::from_str(""));
     }
 
     fn import_rows(
@@ -363,7 +439,9 @@ impl SettingsController {
                     check.setFrame(rect(8., y + 20., width - 34., 22.));
                     list.addSubview(&check);
                     let description = format!("{name}   ·   {}", detail(&item));
+                    check.setTag(rows.len() as isize);
                     rows.push(Choice {
+                        manual: Cell::new(None),
                         connection: item.connection,
                         check,
                     });
@@ -466,6 +544,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn filename_names_the_profile_without_changing_the_target() {
+        use std::io::Write;
+        let name = format!("Customer {} AS 6.2", std::process::id());
+        let path = std::env::temp_dir().join(format!("{name}.rdp"));
+        std::fs::File::create_new(&path)
+            .unwrap()
+            .write_all(b"full address:s:pc.example:3390")
+            .unwrap();
+        let c = read(&path).unwrap().connection;
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(c.name, name);
+        assert_eq!((c.host.as_str(), c.port), ("pc.example", 3390));
+    }
+
+    #[test]
     fn duplicates_follow_the_effective_account_and_route() {
         let mut existing = rdp_file::new_rdp("PC.example", "alice").unwrap();
         existing.domain = Some("TEAM".into());
@@ -474,6 +567,9 @@ mod tests {
         let duplicate = |c: &Connection| known.contains(&Destination::new(c, r"team\ALICE"));
         assert!(!known.contains(&Destination::new(&file, "")));
         assert!(duplicate(&file));
+        file.rdp.administrative_session = true;
+        assert!(!duplicate(&file));
+        file.rdp.administrative_session = false;
         file.port = 3390;
         assert!(!duplicate(&file));
         file.port = 3389;

@@ -451,7 +451,13 @@ pub fn recent_errors(mtm: MainThreadMarker, display: &str, details: &str) -> boo
 }
 
 /// Ask the user to trust a server key fingerprint. Returns true if accepted.
-pub fn prompt_certificate(mtm: MainThreadMarker, fingerprint: &str, is_change: bool) -> bool {
+pub fn prompt_certificate(
+    mtm: MainThreadMarker,
+    name: &str,
+    endpoint: &str,
+    fingerprint: &str,
+    is_change: bool,
+) -> bool {
     let alert = NSAlert::new(mtm);
     let title = if is_change {
         "Server key has CHANGED"
@@ -467,7 +473,9 @@ pub fn prompt_certificate(mtm: MainThreadMarker, fingerprint: &str, is_change: b
         format!("First connection to this server.\n\nKey fingerprint:\n{fingerprint}")
     };
     alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(&body));
+    alert.setInformativeText(&NSString::from_str(&format!(
+        "{name} ({endpoint})\n\n{body}"
+    )));
     if is_change {
         alert.setAlertStyle(NSAlertStyle::Critical);
         alert.addButtonWithTitle(&NSString::from_str("Cancel"));

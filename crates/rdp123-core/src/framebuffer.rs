@@ -34,15 +34,19 @@ struct Inner {
     generation: u64,
     /// Regions changed at a given generation, oldest first.
     dirty: VecDeque<(u64, DirtyRect)>,
-    /// Presenters synced before this generation must copy everything (set on
-    /// resize and on dirty-log overflow).
+    /// Presenters older than the last full update, resize or log overflow
+    /// must copy the current framebuffer once.
     full_dirty_generation: u64,
 }
 
 impl Inner {
     fn mark_dirty(&mut self, left: usize, top: usize, right: usize, bottom: usize) {
         self.generation += 1;
-        if self.dirty.len() >= MAX_DIRTY_ENTRIES {
+        let full_frame = left == 0
+            && top == 0
+            && right == usize::from(self.width)
+            && bottom == usize::from(self.height);
+        if full_frame || self.dirty.len() >= MAX_DIRTY_ENTRIES {
             self.dirty.clear();
             self.full_dirty_generation = self.generation;
             return;
@@ -323,6 +327,32 @@ mod tests {
         let mut buf = vec![0u8; 3];
         fb.present_into(&mut buf, u64::MAX).unwrap();
         assert_eq!(buf.len(), 2 * 2 * BYTES_PER_PIXEL);
+    }
+
+    #[test]
+    fn full_update_supersedes_older_regions_but_keeps_later_edits() {
+        let fb = SharedFramebuffer::new();
+        fb.resize(2, 2);
+        let mut stale = Vec::new();
+        let (_, _, initial) = fb.present_into(&mut stale, 0).unwrap();
+        fb.blit_rect(&[1; 16], 1, 1, 1, 1);
+        fb.blit_rect(&[2; 16], 0, 0, 2, 2);
+        fb.blit_rect(&[3; 16], 0, 0, 2, 2);
+        assert!(fb.inner.lock().unwrap().dirty.is_empty());
+
+        let mut current = [0xee; 24];
+        let (_, _, full) = fb.present_into_stride(&mut current, 12, initial).unwrap();
+        assert_eq!(full, initial + 3);
+        assert_eq!(&current[..8], &[3; 8]);
+        current[0] = 0x77; // A partial sync must not touch this pixel.
+        fb.blit_rect(&[4; 16], 1, 1, 1, 1);
+        fb.present_into_stride(&mut current, 12, full).unwrap();
+        assert_eq!(current[0], 0x77);
+        assert_eq!(&current[8..12], &[0xee; 4]);
+        assert_eq!(&current[16..20], &[4; 4]);
+        fb.present_into(&mut stale, initial).unwrap();
+        assert_eq!(&stale[..12], &[3; 12]);
+        assert_eq!(&stale[12..], &[4; 4]);
     }
 
     #[test]

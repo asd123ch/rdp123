@@ -55,7 +55,7 @@ pub fn automatic_checks_enabled(store: &ProfileStore) -> bool {
     store
         .load_document()
         .map(|document| document.settings.check_for_updates)
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 /// Check now and report the outcome to `callback` on the main thread. A check

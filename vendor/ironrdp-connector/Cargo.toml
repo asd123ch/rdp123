@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.94"
 name = "ironrdp-connector"
-version = "0.13.0"
+version = "0.14.0"
 authors = [
     "Devolutions Inc. <infos@devolutions.net>",
     "Teleport <goteleport.com>",
@@ -50,6 +50,7 @@ remote-guard = [
     "dep:ironrdp-rdpear",
     "dep:secrecy",
     "sspi/dns_resolver",
+    "dep:hickory-resolver",
 ]
 
 [lib]
@@ -58,33 +59,41 @@ path = "src/lib.rs"
 test = false
 doctest = false
 
+[dependencies.hickory-resolver]
+version = "0.25.2"
+optional = true
+
 [dependencies.ironrdp-core]
-version = "0.3"
+version = "0.3.1"
 
 [dependencies.ironrdp-dvc]
-version = "0.10"
+version = "0.11.0"
 optional = true
 
 [dependencies.ironrdp-error]
-version = "0.2"
+version = "0.2.1"
 
 [dependencies.ironrdp-pdu]
-version = "0.11"
+version = "0.12.0"
 features = ["std"]
 
 [dependencies.ironrdp-rdpear]
-version = "0.1"
+version = "0.2.0"
 optional = true
 
+[dependencies.ironrdp-rdpsec]
+version = "0.1.0"
+
 [dependencies.ironrdp-svc]
-version = "0.10"
+version = "0.11.0"
+features = ["rdpsec"]
 
 [dependencies.picky]
 optional = true
 version = "=7.0.0-rc.31"
 
 [dependencies.picky-asn1-der]
-version = "0.5"
+version = "0.5.7"
 
 [dependencies.picky-asn1-x509]
 version = "0.16"
@@ -101,7 +110,7 @@ version = "0.10"
 optional = true
 
 [dependencies.serde_json]
-version = "1"
+version = "1.0.50"
 
 [dependencies.sspi]
 version = "0.24"
@@ -116,6 +125,9 @@ version = "2.5"
 [dependencies.zeroize]
 optional = true
 version = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.time]
+version = "0.3.46"
 
 [lints.clippy]
 alloc_instead_of_core = "warn"

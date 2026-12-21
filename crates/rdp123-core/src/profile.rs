@@ -310,6 +310,8 @@ pub struct RdpOptions {
     #[serde(default)]
     pub fullscreen: bool,
     #[serde(default)]
+    pub administrative_session: bool,
+    #[serde(default)]
     pub reconnect: bool,
     #[serde(default = "default_reconnect_rate")]
     pub reconnect_per_minute: u32,
@@ -347,6 +349,7 @@ impl Default for RdpOptions {
             resolution_mode: ResolutionMode::default(),
             resolution: None,
             fullscreen: false,
+            administrative_session: false,
             reconnect: false,
             reconnect_per_minute: default_reconnect_rate(),
             password_policy: PasswordPolicy::default(),
@@ -655,6 +658,50 @@ impl Document {
     }
 }
 
+/// Keychain writes happen off the UI thread. Append to the latest document
+/// on the main thread, alongside the other profile writers.
+pub struct PendingImport {
+    store: ProfileStore,
+    connections: Vec<Connection>,
+    written: Vec<String>,
+}
+
+impl PendingImport {
+    pub fn commit(mut self) -> Result<Document> {
+        let result = (|| {
+            let mut doc = self.store.load_document()?;
+            doc.connections.append(&mut self.connections);
+            self.store.save_document(&doc)?;
+            self.written.clear();
+            Ok(doc)
+        })();
+        result.map_err(|error| self.rollback(error))
+    }
+
+    fn rollback(&mut self, error: anyhow::Error) -> anyhow::Error {
+        let failures = self
+            .written
+            .drain(..)
+            .filter(|id| crate::secrets::delete_password(id).is_err())
+            .count();
+        if failures == 0 {
+            error
+        } else {
+            error.context(format!("Could not remove {failures} new Keychain entries"))
+        }
+    }
+}
+
+impl Drop for PendingImport {
+    fn drop(&mut self) {
+        for id in self.written.drain(..) {
+            if let Err(error) = crate::secrets::delete_password(&id) {
+                tracing::warn!("could not clean up an unfinished import: {error}");
+            }
+        }
+    }
+}
+
 /// Reads and writes the persisted document.
 #[derive(Debug, Clone)]
 pub struct ProfileStore {
@@ -731,9 +778,11 @@ impl ProfileStore {
             fs::rename(&tmp, &self.path)
                 .with_context(|| format!("replacing {}", self.path.display()))?;
             if let Some(parent) = self.path.parent() {
-                File::open(parent)
-                    .and_then(|dir| dir.sync_all())
-                    .with_context(|| format!("syncing {}", parent.display()))?;
+                // Rename has committed the new file. Do not roll back its
+                // credentials if the subsequent directory sync fails.
+                if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
+                    tracing::warn!("profile directory sync failed: {error}");
+                }
             }
             Ok(())
         })();
@@ -761,7 +810,14 @@ impl ProfileStore {
                 .iter()
                 .find(|c| c.id == connection.id)
                 .context("connection was removed while Settings was open; reopen Settings")?;
-            connection.cert_fingerprint = latest.cert_fingerprint.clone();
+            connection.cert_fingerprint = if latest.host.eq_ignore_ascii_case(&connection.host)
+                && latest.port == connection.port
+                && latest.kind == connection.kind
+            {
+                latest.cert_fingerprint.clone()
+            } else {
+                None
+            };
             connection.rdp.last_window_size = latest.rdp.last_window_size;
             if connection.rdp.password_policy == before.rdp.password_policy {
                 connection.rdp.password_policy = latest.rdp.password_policy;
@@ -771,15 +827,15 @@ impl ProfileStore {
         Ok(merged)
     }
 
-    /// Append reviewed profiles to the latest document without rewriting existing credentials.
-    pub fn import_connections(
+    /// Validate the batch before staging any shared credentials.
+    pub fn prepare_import(
         &self,
         mut incoming: Vec<Connection>,
         group: &str,
         username: &str,
         password: &str,
         gateway_user: &str,
-    ) -> Result<Document> {
+    ) -> Result<PendingImport> {
         let group = group.trim();
         if group.eq_ignore_ascii_case("Ungrouped") {
             bail!("Leave Group empty for ungrouped connections.");
@@ -825,42 +881,21 @@ impl ProfileStore {
         if remember.is_empty() && !password.is_empty() {
             bail!("Microsoft Entra connections do not use a saved PC password.");
         }
+        let first = doc.connections.len();
         doc.connections.append(&mut incoming);
-        // Check all IDs and settings before writing any new Keychain entries.
         doc.validate()?;
-        let mut written = 0;
-        let result = (|| {
-            for id in &remember {
-                crate::secrets::store_password(id, password)?;
-                written += 1;
+        let mut batch = PendingImport {
+            store: self.clone(),
+            connections: doc.connections.split_off(first),
+            written: Vec::new(),
+        };
+        for id in remember {
+            if let Err(error) = crate::secrets::store_password(&id, password) {
+                return Err(batch.rollback(error));
             }
-            self.save_document(&doc)
-        })();
-        if let Err(error) = result {
-            let mut failures = 0;
-            for id in &remember[..written] {
-                if crate::secrets::delete_password(id).is_err() {
-                    failures += 1;
-                }
-            }
-            if failures > 0 {
-                bail!("{error:#}. Could not remove {failures} new Keychain entries.");
-            }
-            return Err(error);
+            batch.written.push(id);
         }
-        Ok(doc)
-    }
-
-    /// Load just the connection list.
-    pub fn load(&self) -> Result<Vec<Connection>> {
-        Ok(self.load_document()?.connections)
-    }
-
-    /// Replace the connection list, preserving other settings.
-    pub fn save(&self, connections: &[Connection]) -> Result<()> {
-        let mut doc = self.load_document()?;
-        doc.connections = connections.to_vec();
-        self.save_document(&doc)
+        Ok(batch)
     }
 
     /// Update just the pinned fingerprint for one connection and persist.
@@ -1047,6 +1082,10 @@ mod tests {
         );
         assert_eq!(saved.connections[0].name, "Renamed");
         assert!(saved.settings.mac_shortcuts);
+        let mut retargeted = saved.clone();
+        retargeted.connections[0].host = "other.example".into();
+        let updated = store.save_settings_document(&saved, &retargeted).unwrap();
+        assert_eq!(updated.connections[0].cert_fingerprint, None);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1161,8 +1200,13 @@ mod tests {
     fn bulk_import_preserves_existing_profiles_and_separates_gateway_accounts() {
         use crate::rdp_file::{import, new_rdp};
         let (store, dir) = test_store();
-        let original = new_rdp("existing.example", "user").unwrap();
-        store.save(std::slice::from_ref(&original)).unwrap();
+        let mut original = new_rdp("existing.example", "user").unwrap();
+        store
+            .save_document(&Document {
+                connections: vec![original.clone()],
+                ..Default::default()
+            })
+            .unwrap();
         let mut profiles = (0..226)
             .map(|i| new_rdp(&format!("pc{i}.example"), "old").unwrap())
             .collect::<Vec<_>>();
@@ -1170,13 +1214,19 @@ mod tests {
             b"full address:s:pc.example\ngatewayhostname:s:gw.example\ngatewayusagemethod:i:1";
         profiles.push(import(&file[..]).unwrap().connection);
         assert!(store
-            .import_connections(profiles.clone(), "Lab", "user", "", "")
+            .prepare_import(profiles.clone(), "Lab", "user", "", "")
+            .and_then(PendingImport::commit)
             .is_err());
-        assert_eq!(store.load().unwrap().len(), 1);
-        store
-            .import_connections(profiles, " Lab ", r"TEAM\alice", "", "gateway-user")
+        assert_eq!(store.load_document().unwrap().connections.len(), 1);
+        let pending = store
+            .prepare_import(profiles, " Lab ", r"TEAM\alice", "", "gateway-user")
             .unwrap();
-        let saved = store.load().unwrap();
+        store
+            .set_last_window_size(&original.id, (1200, 800))
+            .unwrap();
+        original.rdp.last_window_size = Some((1200, 800));
+        pending.commit().unwrap();
+        let saved = store.load_document().unwrap().connections;
         assert_eq!(saved.len(), 228);
         assert_eq!(serde_json::json!(saved[0]), serde_json::json!(original));
         assert!(saved[1..].iter().all(|c| c.group == "Lab"
@@ -1202,7 +1252,9 @@ mod tests {
         let password = new_id();
         let profiles = vec![first.clone(), second.clone(), entra.clone()];
         let save = |store: &ProfileStore| {
-            store.import_connections(profiles.clone(), "", "alice", &password, "")
+            store
+                .prepare_import(profiles.clone(), "", "alice", &password, "")
+                .and_then(PendingImport::commit)
         };
         let broken = ProfileStore {
             path: dir.join("missing/connections.json"),

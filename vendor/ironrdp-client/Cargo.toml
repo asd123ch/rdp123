@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "ironrdp-client"
-version = "0.2.0"
+version = "0.3.0"
 authors = [
     "Devolutions Inc. <infos@devolutions.net>",
     "Teleport <goteleport.com>",
@@ -44,29 +44,62 @@ publish-features = ["rustls"]
 [features]
 __test = []
 all = [
-    "wslg",
-    "sound",
+    "audio-endpoints",
+    "avd-directstream",
+    "avd-nano",
+    "camera",
     "clipboard",
-    "rdpdr",
-    "smartcard",
-    "gateway",
-    "dvc-pipe-proxy",
+    "cloud",
+    "core-input",
+    "dsgfx",
     "dvc-com-plugin",
-    "webauthn",
-    "vmconnect",
+    "dvc-pipe-proxy",
+    "easy-print",
+    "entra-auth",
+    "gateway",
     "location",
+    "mmr",
+    "multipoint",
+    "nano",
+    "nano-side",
+    "pnp",
+    "rail-dvc",
+    "rdpdr",
+    "rdsext",
+    "rdsredir",
+    "remote-assistance",
+    "smartcard",
+    "sound",
+    "teams-slimcore",
+    "teams-webrtc-audio",
+    "teams-webview",
     "telemetry",
     "text-input",
-    "multipoint",
-    "core-input",
-    "w365",
-    "camera",
-    "video",
+    "tsmf",
+    "twain",
     "udp",
     "usb",
-    "pnp",
-    "cloud",
+    "video",
+    "vmconnect",
+    "w365",
+    "webauthn",
+    "wslg",
+]
+audio-endpoints = [
+    "sound",
+    "dep:ironrdp-rdpaudio",
+    "ironrdp-rdpsnd-native/endpoints",
+]
+avd-directstream = [
+    "gateway",
     "entra-auth",
+    "dep:ironrdp-directstream",
+    "dep:ironrdp-directstream-tokio",
+]
+avd-nano = [
+    "gateway",
+    "entra-auth",
+    "dep:ironrdp-rdpnano",
 ]
 camera = [
     "dep:ironrdp-rdpecam",
@@ -86,11 +119,17 @@ cloud = [
 ]
 core-input = ["dep:ironrdp-rdpeci"]
 default = []
+dsgfx = ["avd-directstream"]
 dvc-com-plugin = [
     "dep:ironrdp-dvc-com-plugin",
-    "dep:windows",
+    "windows/Win32_System_Registry",
 ]
 dvc-pipe-proxy = ["dep:ironrdp-dvc-pipe-proxy"]
+easy-print = [
+    "rdpdr",
+    "dep:ironrdp-rdpexps",
+    "dep:ironrdp-rdpdr-native",
+]
 entra-auth = [
     "dep:base64",
     "dep:picky",
@@ -98,12 +137,34 @@ entra-auth = [
     "dep:reqwest",
     "dep:serde",
     "dep:serde_json",
-    "dep:windows",
     "dep:zeroize",
+    "windows/Foundation_Collections",
+    "windows/Security_Authentication_Web_Core",
+    "windows/Security_Credentials",
+    "windows/Win32_System_Console",
+    "windows/Win32_System_WinRT",
+    "windows/Win32_UI_WindowsAndMessaging",
 ]
 gateway = ["dep:ironrdp-mstsgu"]
 location = ["dep:ironrdp-rdpel"]
+mmr = [
+    "dep:ironrdp-mmr",
+    "dep:ironrdp-rdpev-native",
+    "ironrdp-rdpev-native/mmr",
+]
 multipoint = ["dep:ironrdp-rdpadrv"]
+nano = [
+    "dep:ironrdp-rdpnano-tokio",
+    "dep:rand",
+]
+nano-side = [
+    "nano",
+    "udp",
+    "gateway",
+    "dep:ironrdp-rdpnano",
+    "dep:rand",
+    "ironrdp-rdpeudp-tokio/ice",
+]
 native-tls = [
     "ironrdp-tls/native-tls",
     "tokio-tungstenite/native-tls",
@@ -126,10 +187,20 @@ qoiz-zstd = [
     "ironrdp-connector/qoiz",
     "ironrdp-session/qoiz-zstd",
 ]
+rail-dvc = ["ironrdp-rail/dvc"]
 rdpdr = [
     "dep:ironrdp-rdpdr",
     "dep:ironrdp-rdpsnd",
 ]
+rdsext = [
+    "dep:ironrdp-rdsext",
+    "dep:ironrdp-rdsext-native",
+]
+rdsredir = [
+    "dep:ironrdp-rdsext",
+    "dep:ironrdp-rdsext-native",
+]
+remote-assistance = ["dep:ironrdp-assistance"]
 remote-guard = [
     "ironrdp-connector/remote-guard",
     "ironrdp-tokio/remote-guard",
@@ -150,9 +221,32 @@ sound = [
     "dep:ironrdp-rdpsnd-native",
     "ironrdp-rdpsnd-native/capture",
     "dep:ironrdp-rdpeai",
+    "ironrdp-rdpev-native?/audio",
+]
+teams-slimcore = ["dep:ironrdp-teamsredir-native"]
+teams-webrtc = [
+    "dep:ironrdp-teamsredir-native",
+    "ironrdp-teamsredir-native/webrtc",
+    "dep:ironrdp-rdpegt",
+]
+teams-webrtc-audio = [
+    "teams-webrtc",
+    "ironrdp-teamsredir-native/audio",
+]
+teams-webview = [
+    "dep:ironrdp-teamsredir-native",
+    "ironrdp-teamsredir-native/webview",
 ]
 telemetry = ["dep:ironrdp-rdpet"]
 text-input = ["dep:ironrdp-rdpetxt"]
+tsmf = [
+    "dep:ironrdp-rdpev",
+    "dep:ironrdp-rdpev-native",
+]
+twain = [
+    "dep:ironrdp-rdptwain",
+    "dep:ironrdp-rdptwain-native",
+]
 udp = [
     "dep:ironrdp-rdpeudp",
     "dep:ironrdp-rdpeudp-tokio",
@@ -167,7 +261,10 @@ video = [
     "dep:ironrdp-rdpegt",
 ]
 vmconnect = ["dep:ironrdp-vmconnect"]
-w365 = ["dep:ironrdp-w365"]
+w365 = [
+    "dep:ironrdp-w365",
+    "windows/Win32_System_Registry",
+]
 webauthn = [
     "dep:ironrdp-rdpewa",
     "dep:ironrdp-rdpewa-native",
@@ -175,7 +272,7 @@ webauthn = [
 ]
 wslg = [
     "dep:ironrdp-gfxredir",
-    "dep:windows",
+    "windows/Win32_System_Memory",
 ]
 
 [lib]
@@ -195,148 +292,204 @@ optional = true
 version = "0.3"
 features = ["sink"]
 
+[dependencies.ironrdp-assistance]
+version = "0.2.0"
+optional = true
+
 [dependencies.ironrdp-cfg]
-version = "0.4"
+version = "0.5.0"
 
 [dependencies.ironrdp-cliprdr]
-version = "0.9"
+version = "0.10.0"
 optional = true
 
 [dependencies.ironrdp-cliprdr-native]
-version = "0.9"
+version = "0.10.0"
 optional = true
 
 [dependencies.ironrdp-connector]
-version = "0.13.0"
+version = "0.14.0"
 
 [dependencies.ironrdp-core]
-version = "0.3"
+version = "0.3.1"
 features = ["alloc"]
 
+[dependencies.ironrdp-directstream]
+version = "0.1.0"
+optional = true
+
+[dependencies.ironrdp-directstream-tokio]
+version = "0.1.0"
+optional = true
+
 [dependencies.ironrdp-displaycontrol]
-version = "0.11"
+version = "0.12.0"
 
 [dependencies.ironrdp-dvc]
-version = "0.10"
+version = "0.11.0"
 
 [dependencies.ironrdp-dvc-pipe-proxy]
-version = "0.7"
+version = "0.8.0"
 optional = true
 
 [dependencies.ironrdp-echo]
-version = "0.6"
+version = "0.7.0"
 
 [dependencies.ironrdp-egfx]
-version = "0.5"
+version = "0.6.0"
 
 [dependencies.ironrdp-graphics]
-version = "0.11.2"
+version = "0.12.0"
+
+[dependencies.ironrdp-mmr]
+version = "0.1.0"
+optional = true
 
 [dependencies.ironrdp-mstsgu]
-version = "0.1.1"
+version = "0.1.2"
 optional = true
 
 [dependencies.ironrdp-pdu]
-version = "0.11"
+version = "0.12.0"
 
 [dependencies.ironrdp-propertyset]
-version = "0.1"
+version = "0.1.1"
 
 [dependencies.ironrdp-rail]
-version = "0.3"
+version = "0.4.0"
 
 [dependencies.ironrdp-rdcleanpath]
-version = "0.3"
+version = "0.3.1"
 
 [dependencies.ironrdp-rdpadrv]
+version = "0.2.0"
+optional = true
+
+[dependencies.ironrdp-rdpaudio]
 version = "0.1.0"
 optional = true
 
 [dependencies.ironrdp-rdpdr]
-version = "0.9"
+version = "0.10.0"
 optional = true
 
 [dependencies.ironrdp-rdpeai]
-version = "0.3"
+version = "0.4.0"
 optional = true
 
 [dependencies.ironrdp-rdpeci]
-version = "0.1.0"
-optional = true
-
-[dependencies.ironrdp-rdpegt]
-version = "0.2"
-optional = true
-
-[dependencies.ironrdp-rdpei]
-version = "0.3"
-
-[dependencies.ironrdp-rdpel]
-version = "0.0.3"
-optional = true
-
-[dependencies.ironrdp-rdpemsc]
-version = "0.1.0"
-
-[dependencies.ironrdp-rdpepnp]
-version = "0.1"
-optional = true
-
-[dependencies.ironrdp-rdpet]
-version = "0.1"
-optional = true
-
-[dependencies.ironrdp-rdpetxt]
-version = "0.1.0"
-optional = true
-
-[dependencies.ironrdp-rdpeudp]
-version = "0.1"
-optional = true
-
-[dependencies.ironrdp-rdpeudp-tokio]
-version = "0.3.0"
-optional = true
-
-[dependencies.ironrdp-rdpeusb]
-version = "0.2"
-optional = true
-
-[dependencies.ironrdp-rdpeusb-native]
-version = "0.1"
-optional = true
-
-[dependencies.ironrdp-rdpevor]
-version = "0.2"
-optional = true
-
-[dependencies.ironrdp-rdpsnd]
-version = "0.11"
-optional = true
-
-[dependencies.ironrdp-rdpsnd-native]
-version = "0.9"
-optional = true
-
-[dependencies.ironrdp-session]
-version = "0.14.1"
-
-[dependencies.ironrdp-svc]
-version = "0.10"
-
-[dependencies.ironrdp-tls]
-version = "0.3"
-
-[dependencies.ironrdp-tokio]
-version = "0.13.0"
-features = ["reqwest"]
-
-[dependencies.ironrdp-vmconnect]
 version = "0.2.0"
 optional = true
 
+[dependencies.ironrdp-rdpegt]
+version = "0.3.0"
+optional = true
+
+[dependencies.ironrdp-rdpei]
+version = "0.4.0"
+
+[dependencies.ironrdp-rdpel]
+version = "0.0.4"
+optional = true
+
+[dependencies.ironrdp-rdpemsc]
+version = "0.2.0"
+
+[dependencies.ironrdp-rdpepnp]
+version = "0.2.0"
+optional = true
+
+[dependencies.ironrdp-rdpet]
+version = "0.2.0"
+optional = true
+
+[dependencies.ironrdp-rdpetxt]
+version = "0.2.0"
+optional = true
+
+[dependencies.ironrdp-rdpeudp]
+version = "0.1.2"
+optional = true
+
+[dependencies.ironrdp-rdpeudp-tokio]
+version = "0.4.0"
+optional = true
+
+[dependencies.ironrdp-rdpeusb]
+version = "0.3.0"
+optional = true
+
+[dependencies.ironrdp-rdpeusb-native]
+version = "0.2.0"
+optional = true
+
+[dependencies.ironrdp-rdpev]
+version = "0.1.0"
+optional = true
+
+[dependencies.ironrdp-rdpev-native]
+version = "0.1.0"
+optional = true
+
+[dependencies.ironrdp-rdpevor]
+version = "0.3.0"
+optional = true
+
+[dependencies.ironrdp-rdpnano]
+version = "0.1.0"
+optional = true
+
+[dependencies.ironrdp-rdpnano-tokio]
+version = "0.1.0"
+optional = true
+
+[dependencies.ironrdp-rdpsnd]
+version = "0.12.0"
+optional = true
+
+[dependencies.ironrdp-rdpsnd-native]
+version = "0.10.0"
+optional = true
+
+[dependencies.ironrdp-rdptwain]
+version = "0.1.0"
+optional = true
+
+[dependencies.ironrdp-rdptwain-native]
+version = "0.1.0"
+optional = true
+
+[dependencies.ironrdp-rdsext]
+version = "0.1.0"
+optional = true
+
+[dependencies.ironrdp-rdsext-native]
+version = "0.1.0"
+optional = true
+
+[dependencies.ironrdp-session]
+version = "0.15.0"
+
+[dependencies.ironrdp-svc]
+version = "0.11.0"
+
+[dependencies.ironrdp-teamsredir-native]
+version = "0.1.0"
+optional = true
+
+[dependencies.ironrdp-tls]
+version = "0.3.2"
+
+[dependencies.ironrdp-tokio]
+version = "0.14.0"
+features = ["reqwest"]
+
+[dependencies.ironrdp-vmconnect]
+version = "0.3.0"
+optional = true
+
 [dependencies.ironrdp-w365]
-version = "0.1"
+version = "0.2.0"
 optional = true
 
 [dependencies.picky]
@@ -364,7 +517,7 @@ features = ["derive"]
 optional = true
 
 [dependencies.serde_json]
-version = "1"
+version = "1.0.50"
 optional = true
 
 [dependencies.smallvec]
@@ -404,30 +557,38 @@ optional = true
 version = "0.26"
 
 [target."cfg(windows)".dependencies.ironrdp-dvc-com-plugin]
-version = "0.3"
+version = "0.4.0"
 optional = true
 
 [target."cfg(windows)".dependencies.ironrdp-egfx-native]
-version = "0.2"
+version = "0.3.0"
 
 [target."cfg(windows)".dependencies.ironrdp-gfxredir]
-version = "0.1.0"
+version = "0.2.0"
+optional = true
+
+[target."cfg(windows)".dependencies.ironrdp-rdpdr-native]
+version = "0.10.0"
 optional = true
 
 [target."cfg(windows)".dependencies.ironrdp-rdpecam]
-version = "0.2"
+version = "0.3.0"
 optional = true
 
 [target."cfg(windows)".dependencies.ironrdp-rdpecam-native]
-version = "0.2"
+version = "0.3.0"
 optional = true
 
 [target."cfg(windows)".dependencies.ironrdp-rdpewa]
-version = "0.3"
+version = "0.4.0"
 optional = true
 
 [target."cfg(windows)".dependencies.ironrdp-rdpewa-native]
-version = "0.3"
+version = "0.4.0"
+optional = true
+
+[target."cfg(windows)".dependencies.ironrdp-rdpexps]
+version = "0.1.0"
 optional = true
 
 [target."cfg(windows)".dependencies.socket2]
@@ -439,17 +600,9 @@ version = "1"
 [target."cfg(windows)".dependencies.windows]
 version = "0.62"
 features = [
-    "Foundation_Collections",
-    "Security_Authentication_Web_Core",
-    "Security_Credentials",
     "Win32_Foundation",
-    "Win32_System_Console",
-    "Win32_System_Memory",
-    "Win32_System_Registry",
-    "Win32_System_WinRT",
-    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Time",
 ]
-optional = true
 
 [lints.clippy]
 alloc_instead_of_core = "warn"

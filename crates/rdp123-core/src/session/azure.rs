@@ -6,7 +6,7 @@ use ironrdp_client::{
     rdp::{RdpClient, RdpInputEvent as Input, RdpOutputEvent as Output},
 };
 use ironrdp_input::Database;
-use std::{sync::atomic::Ordering, time::Duration};
+use std::time::Duration;
 use tokio::sync::mpsc::Receiver;
 
 use super::{
@@ -85,22 +85,17 @@ pub(super) async fn run(
     let mut driver = Box::pin(client.run());
     let mut finished = false;
     loop {
-        if connected && pending.release_all_keys.swap(false, Ordering::AcqRel) {
-            let released = keys.release_all();
-            if !released.is_empty() {
-                send(Input::FastPath(released))?;
-            }
-        }
         tokio::select! {
             () = &mut driver, if !finished => finished = true,
             _ = &mut deadline, if !connected => bail!("Azure Virtual Desktop connection timed out."),
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(()) };
-                if matches!(command, SessionCommand::ReleaseAllKeys) {
-                    continue; // handled above, even when the queue was full
-                }
                 match super::resolve_pending_command(command,pending) {
                     Some(SessionCommand::Shutdown) => return Ok(()),
+                    Some(SessionCommand::ReleaseAllKeys) if connected => {
+                        let released = keys.release_all();
+                        if !released.is_empty() { send(Input::FastPath(released))?; }
+                    }
                     Some(SessionCommand::Input(events)) if connected => {
                         let (ops,_) = super::translate_input(events,config.swap_cmd_alt);
                         let batch = keys.apply(ops);

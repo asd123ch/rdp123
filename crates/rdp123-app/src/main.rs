@@ -12,10 +12,39 @@ mod web_auth;
 mod window;
 
 use objc2::runtime::ProtocolObject;
-use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate};
+use objc2::{define_class, msg_send, rc::Retained, ClassType, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSEvent, NSEventMask,
+    NSEventTrackingRunLoopMode, NSEventType,
+};
+use objc2_foundation::{NSDate, NSRunLoopMode};
 
 use delegate::AppDelegate;
+
+define_class!(
+    #[unsafe(super(NSApplication))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RDP123Application"]
+    struct Application;
+
+    impl Application {
+        // NSMenu tracks keys before the field editor, bypassing local event monitors.
+        // Never let both the menu and the search field advance the selection.
+        #[unsafe(method_id(nextEventMatchingMask:untilDate:inMode:dequeue:))]
+        fn next_event(
+            &self, mask: NSEventMask, until: Option<&NSDate>, mode: &NSRunLoopMode, dequeue: bool,
+        ) -> Option<Retained<NSEvent>> {
+            let event: Option<Retained<NSEvent>> = unsafe {
+                msg_send![super(self), nextEventMatchingMask: mask, untilDate: until, inMode: mode, dequeue: dequeue]
+            };
+            event.filter(|e| {
+                !(dequeue && e.r#type() == NSEventType::KeyDown
+                    && mode == unsafe { NSEventTrackingRunLoopMode }
+                    && delegate::handle_menu_key(e))
+            })
+        }
+    }
+);
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -28,7 +57,8 @@ fn main() {
         .init();
 
     let mtm = MainThreadMarker::new().expect("main() must run on the main thread");
-    let app = NSApplication::sharedApplication(mtm);
+    let app: Retained<NSApplication> =
+        unsafe { msg_send![Application::class(), sharedApplication] };
     // Menu-bar resident: no Dock icon, no main menu bar.
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 

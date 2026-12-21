@@ -57,11 +57,66 @@ pub(crate) fn save_workspace(key: uuid::Uuid, bytes: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn delete_workspace(key: uuid::Uuid) -> Result<()> {
-    match delete_generic_password(WORKSPACES, &key.to_string()) {
+    delete_if_present(WORKSPACES, &key.to_string())
+}
+
+fn delete_if_present(service: &str, account: &str) -> Result<()> {
+    match delete_generic_password(service, account) {
         Ok(()) => Ok(()),
         Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Restore the previous entries if either a later write or the profile save fails.
+pub fn save_with_credentials<T>(
+    pc: Option<(&str, &str)>,
+    gateway: Option<(&str, &str)>,
+    save: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    with_password(SERVICE, pc, || {
+        with_password(GATEWAY_SERVICE, gateway, save)
+    })
+}
+
+fn with_password<T>(
+    service: &str,
+    change: Option<(&str, &str)>,
+    save: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let Some((account, password)) = change.filter(|(_, password)| !password.is_empty()) else {
+        return save();
+    };
+    let previous = load_from_service(service, account)?.map(Zeroizing::new);
+    set_generic_password(service, account, password.as_bytes())?;
+    save().map_err(|error| {
+        let rollback = match previous {
+            Some(old) => set_generic_password(service, account, old.as_bytes()),
+            None => delete_generic_password(service, account),
+        };
+        match rollback {
+            Ok(()) => error,
+            Err(reason) => error.context(format!("Could not undo Keychain change: {reason}")),
+        }
+    })
+}
+
+#[test]
+#[ignore = "Uses temporary macOS Keychain entries"]
+fn failed_profile_save_restores_both_credentials() {
+    let id = uuid::Uuid::new_v4().to_string();
+    store_password(&id, "before").unwrap();
+    let result: Result<()> =
+        save_with_credentials(Some((&id, "after")), Some((&id, "gateway")), || {
+            Err(anyhow!("profile save failed"))
+        });
+    let pc = load_password(&id);
+    let gateway = load_gateway_password(&id);
+    delete_password(&id).unwrap();
+    delete_gateway_password(&id).unwrap();
+    assert!(result.is_err());
+    assert_eq!(pc.unwrap().as_deref(), Some("before"));
+    assert_eq!(gateway.unwrap(), None);
 }
 
 /// Store or overwrite the password for `account`.
@@ -82,11 +137,7 @@ pub fn store_gateway_password(account: &str, password: &str) -> Result<()> {
 }
 
 pub fn delete_gateway_password(account: &str) -> Result<()> {
-    match delete_generic_password(GATEWAY_SERVICE, account) {
-        Ok(()) => Ok(()),
-        Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    delete_if_present(GATEWAY_SERVICE, account)
 }
 
 /// Load the password for `account`, or `None` if there is no entry.
@@ -138,12 +189,6 @@ fn load_from_service(service: &str, account: &str) -> Result<Option<String>> {
 /// under [`LEGACY_SERVICE`] that [`load_password`] would otherwise bring back.
 /// Missing entries are treated as success.
 pub fn delete_password(account: &str) -> Result<()> {
-    for service in [SERVICE, LEGACY_SERVICE] {
-        match delete_generic_password(service, account) {
-            Ok(()) => {}
-            Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
+    delete_if_present(SERVICE, account)?;
+    delete_if_present(LEGACY_SERVICE, account)
 }

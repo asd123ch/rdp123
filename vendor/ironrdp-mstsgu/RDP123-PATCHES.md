@@ -1,7 +1,7 @@
 # RDP123 changes to ironrdp-mstsgu
 
-Based on crates.io `ironrdp-mstsgu` 0.1.0, IronRDP commit
-[`b13befa`](https://github.com/Devolutions/IronRDP/tree/b13befa0db86f48f523a0b2b007e399f9811e0ec/crates/ironrdp-mstsgu).
+Based on crates.io `ironrdp-mstsgu` 0.1.2, IronRDP commit
+[`5ea5b35`](https://github.com/Devolutions/IronRDP/tree/5ea5b359f3c1e6367237a51e9856d3d620989bba/crates/ironrdp-mstsgu).
 Keep these differences in mind when upgrading:
 
 - The RDP123 entry point requires trusted gateway TLS and a consent callback.
@@ -14,9 +14,9 @@ Keep these differences in mind when upgrading:
   the session owner, including explicit failed channel closures.
 - Report malformed control responses as errors, split writes to fit the RDG
   data frame, and consume each buffered input frame before receiving another.
-- Preserve bytes buffered during a WebSocket upgrade and handle WebSocket
-  control frames separately from RDG data. Use the full gateway authority in
-  HTTP requests, while validating TLS against the hostname.
+- Use `tokio-tungstenite` 0.30. Preserve bytes buffered during a WebSocket
+  upgrade and handle control frames separately from RDG data. Use the full
+  gateway authority in HTTP requests, while validating TLS against the hostname.
 
 The upstream consent suite runs in the workspace as `gateway_protocol`, with
 additional tests for revocation, WebSocket upgrades and large transfers.

@@ -142,14 +142,23 @@ impl SettingsController {
         pane
     }
 
+    pub fn add_sign_in_menu(&self, menu: &NSMenu) {
+        if self
+            .ivars()
+            .workspaces
+            .get()
+            .and_then(Pane::pending_auth)
+            .is_some()
+        {
+            let item = self.list_action(menu, SHOW_SIGN_IN, sel!(workspaceAction:));
+            item.setTag(SHOW_LOGIN);
+        }
+    }
+
     pub fn add_workspace_menu(&self, menu: &NSMenu) {
         let Some(pane) = self.ivars().workspaces.get() else {
             return;
         };
-        if pane.pending_auth().is_some() {
-            let item = self.list_action(menu, SHOW_SIGN_IN, sel!(workspaceAction:));
-            item.setTag(SHOW_LOGIN);
-        }
         let accounts = pane.accounts.borrow();
         if accounts.is_empty() {
             return;
